@@ -1,0 +1,26 @@
+[package]
+name = "dufs-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "local-drive"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true
+dufs-core = { path = "../dufs-core" }
+dufs-fs = { path = "../dufs-fs" }
+
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"
+ctrlc = "3"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.2"

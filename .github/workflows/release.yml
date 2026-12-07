@@ -1,0 +1,138 @@
+name: Build Cross-Platform Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux FUSE3 & D-Bus dev libraries
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config libdbus-1-dev dpkg
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Linux tar.gz installer & deb package
+        run: |
+          mkdir -p dist/linux-tar/local-drive
+          cp target/release/local-drive dist/linux-tar/local-drive/
+          cp packaging/linux/install.sh packaging/linux/uninstall.sh dist/linux-tar/local-drive/
+          chmod +x dist/linux-tar/local-drive/install.sh dist/linux-tar/local-drive/uninstall.sh
+          tar -czf dist/local-drive-linux-x86_64.tar.gz -C dist/linux-tar local-drive
+
+          # Build .deb package
+          mkdir -p dist/deb/DEBIAN dist/deb/usr/bin dist/deb/usr/share/applications
+          cp target/release/local-drive dist/deb/usr/bin/local-drive
+          chmod 755 dist/deb/usr/bin/local-drive
+          cat > dist/deb/usr/share/applications/local-drive.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Local Drive
+          Comment=Cross-platform lightweight file manager mount plugin (dufs / WebDAV)
+          Exec=/usr/bin/local-drive
+          Icon=folder-remote
+          Terminal=false
+          Categories=Network;FileTools;Utility;
+          EOF
+          cat > dist/deb/DEBIAN/control <<'EOF'
+          Package: local-drive
+          Version: 0.1.0
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: fuse3, libdbus-1-3
+          Maintainer: local-drive
+          Description: Lightweight cross-platform file manager mount plugin (dufs / WebDAV)
+          EOF
+          dpkg-deb --build dist/deb dist/local-drive-linux-x86_64.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-installers
+          path: |
+            dist/local-drive-linux-x86_64.tar.gz
+            dist/local-drive-linux-x86_64.deb
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_name: arm64
+          - target: x86_64-apple-darwin
+            arch_name: x86_64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package macOS .dmg installer
+        run: |
+          mkdir -p "dist/dmg/Local Drive.app/Contents/MacOS"
+          cp "target/${{ matrix.target }}/release/local-drive" "dist/dmg/Local Drive.app/Contents/MacOS/local-drive"
+          cp packaging/macos/Info.plist "dist/dmg/Local Drive.app/Contents/Info.plist"
+          cp packaging/macos/uninstall.command "dist/dmg/Uninstall Local Drive.command"
+          chmod +x "dist/dmg/Local Drive.app/Contents/MacOS/local-drive" "dist/dmg/Uninstall Local Drive.command"
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "Local Drive" -srcfolder dist/dmg -ov -format UDZO "dist/local-drive-macos-${{ matrix.arch_name }}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch_name }}-installer
+          path: dist/local-drive-macos-${{ matrix.arch_name }}.dmg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows Setup Installer (.exe)
+        shell: pwsh
+        run: |
+          mkdir -Force dist
+          iscc packaging\windows\local-drive.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/local-drive-windows-x86_64-setup.exe
+
+  release:
+    needs: [build-linux, build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
