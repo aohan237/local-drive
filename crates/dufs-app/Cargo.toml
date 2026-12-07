@@ -20,6 +20,7 @@ dufs-fs = { path = "../dufs-fs" }
 clap = { version = "4", features = ["derive"] }
 rpassword = "7"
 ctrlc = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

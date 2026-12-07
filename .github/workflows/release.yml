@@ -27,13 +27,15 @@ jobs:
         run: |
           mkdir -p dist/linux-tar/local-drive
           cp target/release/local-drive dist/linux-tar/local-drive/
+          cp packaging/assets/icon.png dist/linux-tar/local-drive/
           cp packaging/linux/install.sh packaging/linux/uninstall.sh dist/linux-tar/local-drive/
           chmod +x dist/linux-tar/local-drive/install.sh dist/linux-tar/local-drive/uninstall.sh
           tar -czf dist/local-drive-linux-x86_64.tar.gz -C dist/linux-tar local-drive
 
           # Build .deb package
-          mkdir -p dist/deb/DEBIAN dist/deb/usr/bin dist/deb/usr/share/applications
+          mkdir -p dist/deb/DEBIAN dist/deb/usr/bin dist/deb/usr/share/applications dist/deb/usr/share/icons/hicolor/512x512/apps
           cp target/release/local-drive dist/deb/usr/bin/local-drive
+          cp packaging/assets/icon.png dist/deb/usr/share/icons/hicolor/512x512/apps/local-drive.png
           chmod 755 dist/deb/usr/bin/local-drive
           cat > dist/deb/usr/share/applications/local-drive.desktop <<'EOF'
           [Desktop Entry]
@@ -41,13 +43,13 @@ jobs:
           Name=Local Drive
           Comment=Cross-platform lightweight file manager mount plugin (dufs / WebDAV)
           Exec=/usr/bin/local-drive
-          Icon=folder-remote
+          Icon=local-drive
           Terminal=false
           Categories=Network;FileTools;Utility;
           EOF
           cat > dist/deb/DEBIAN/control <<'EOF'
           Package: local-drive
-          Version: 0.1.0
+          Version: 0.1.2
           Section: net
           Priority: optional
           Architecture: amd64
@@ -84,13 +86,33 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Package macOS .dmg installer
+      - name: Package macOS .dmg installer (with AppIcon & ad-hoc codesign)
         run: |
-          mkdir -p "dist/dmg/Local Drive.app/Contents/MacOS"
+          mkdir -p "dist/dmg/Local Drive.app/Contents/MacOS" "dist/dmg/Local Drive.app/Contents/Resources"
           cp "target/${{ matrix.target }}/release/local-drive" "dist/dmg/Local Drive.app/Contents/MacOS/local-drive"
           cp packaging/macos/Info.plist "dist/dmg/Local Drive.app/Contents/Info.plist"
+
+          # Generate macOS AppIcon.icns from icon.png
+          mkdir -p dist/AppIcon.iconset
+          sips -z 16 16     packaging/assets/icon.png --out dist/AppIcon.iconset/icon_16x16.png
+          sips -z 32 32     packaging/assets/icon.png --out dist/AppIcon.iconset/icon_16x16@2x.png
+          sips -z 32 32     packaging/assets/icon.png --out dist/AppIcon.iconset/icon_32x32.png
+          sips -z 64 64     packaging/assets/icon.png --out dist/AppIcon.iconset/icon_32x32@2x.png
+          sips -z 128 128   packaging/assets/icon.png --out dist/AppIcon.iconset/icon_128x128.png
+          sips -z 256 256   packaging/assets/icon.png --out dist/AppIcon.iconset/icon_128x128@2x.png
+          sips -z 256 256   packaging/assets/icon.png --out dist/AppIcon.iconset/icon_256x256.png
+          sips -z 512 512   packaging/assets/icon.png --out dist/AppIcon.iconset/icon_256x256@2x.png
+          sips -z 512 512   packaging/assets/icon.png --out dist/AppIcon.iconset/icon_512x512.png
+          cp packaging/assets/icon.png dist/AppIcon.iconset/icon_512x512@2x.png
+          iconutil -c icns dist/AppIcon.iconset -o "dist/dmg/Local Drive.app/Contents/Resources/AppIcon.icns"
+
+          chmod +x "dist/dmg/Local Drive.app/Contents/MacOS/local-drive"
+          # Ad-hoc sign so Apple Silicon Gatekeeper does not report "app is damaged"
+          codesign --force --deep --sign - "dist/dmg/Local Drive.app"
+
+          cp packaging/macos/install.command "dist/dmg/Install Local Drive.command"
           cp packaging/macos/uninstall.command "dist/dmg/Uninstall Local Drive.command"
-          chmod +x "dist/dmg/Local Drive.app/Contents/MacOS/local-drive" "dist/dmg/Uninstall Local Drive.command"
+          chmod +x "dist/dmg/Install Local Drive.command" "dist/dmg/Uninstall Local Drive.command"
           ln -s /Applications dist/dmg/Applications
           hdiutil create -volname "Local Drive" -srcfolder dist/dmg -ov -format UDZO "dist/local-drive-macos-${{ matrix.arch_name }}.dmg"
 

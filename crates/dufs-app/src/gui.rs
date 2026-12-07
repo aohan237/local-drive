@@ -975,12 +975,28 @@ fn configure_cjk_fonts(ctx: &egui::Context) {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../../../packaging/assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 pub fn run_gui() -> anyhow::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([760.0, 460.0])
+        .with_min_inner_size([640.0, 400.0])
+        .with_title("Local Drive");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([760.0, 460.0])
-            .with_min_inner_size([640.0, 400.0])
-            .with_title("Local Drive"),
+        viewport,
         ..Default::default()
     };
 

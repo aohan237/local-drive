@@ -4,9 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
+ICON_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
 
-mkdir -p "$BIN_DIR" "$APP_DIR"
+mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -Dm755 "$SCRIPT_DIR/local-drive" "$BIN_DIR/local-drive"
+if [ -f "$SCRIPT_DIR/icon.png" ]; then
+  install -Dm644 "$SCRIPT_DIR/icon.png" "$ICON_DIR/local-drive.png"
+fi
 
 cat > "$APP_DIR/local-drive.desktop" <<EOF
 [Desktop Entry]
@@ -14,7 +18,7 @@ Type=Application
 Name=Local Drive
 Comment=跨平台轻量文件浏览器挂载插件（支持 dufs / WebDAV）
 Exec="$BIN_DIR/local-drive"
-Icon=folder-remote
+Icon=local-drive
 Terminal=false
 Categories=Network;FileTools;Utility;
 EOF
