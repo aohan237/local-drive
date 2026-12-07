@@ -13,7 +13,7 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux FUSE3 & D-Bus dev libraries
         run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config libdbus-1-dev dpkg
@@ -57,7 +57,7 @@ jobs:
           EOF
           dpkg-deb --build dist/deb dist/local-drive-linux-x86_64.deb
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-installers
           path: |
@@ -75,7 +75,7 @@ jobs:
             arch_name: x86_64
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -94,7 +94,7 @@ jobs:
           ln -s /Applications dist/dmg/Applications
           hdiutil create -volname "Local Drive" -srcfolder dist/dmg -ov -format UDZO "dist/local-drive-macos-${{ matrix.arch_name }}.dmg"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch_name }}-installer
           path: dist/local-drive-macos-${{ matrix.arch_name }}.dmg
@@ -102,7 +102,7 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -117,7 +117,7 @@ jobs:
           mkdir -Force dist
           iscc packaging\windows\local-drive.iss
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-installer
           path: dist/local-drive-windows-x86_64-setup.exe
@@ -127,12 +127,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
