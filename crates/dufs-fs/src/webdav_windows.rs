@@ -84,8 +84,8 @@ impl MountHandle {
             );
         }
 
-        // Set friendly Explorer drive label ("Local Drive") in user registry
-        set_explorer_drive_label(port, DISPLAY_LABEL);
+        // Set friendly Explorer drive label so Explorer hides `\\127.0.0.1@<port>\DavWWWRoot`
+        set_explorer_drive_label(&drive, port, DISPLAY_LABEL);
 
         info!("Windows 资源管理器盘符映射成功: {} -> {}", drive, url);
         Ok(Self {
@@ -103,6 +103,16 @@ impl MountHandle {
 
     pub fn mount_point(&self) -> &Path {
         &self.mount_point
+    }
+
+    pub fn set_label(&self, label: &str) {
+        let effective = if label.trim().is_empty() {
+            DISPLAY_LABEL
+        } else {
+            label.trim()
+        };
+        let drive = self.mount_point.to_string_lossy();
+        set_explorer_drive_label(&drive, self.port, effective);
     }
 
     pub fn unmount(mut self) {
@@ -145,26 +155,66 @@ fn unmap_windows_drive(drive: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn set_explorer_drive_label(port: u16, label: &str) {
-    let key = format!(
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{}#{}",
-        port, SHARE_NAME
+fn set_explorer_drive_label(drive: &str, port: u16, label: &str) {
+    // 1. Official Windows Shell API: writes exact MountPoints2 key AND immediately refreshes Explorer
+    //    so `(\\127.0.0.1@<port>\DavWWWRoot)` disappears and only `<label> (Z:)` is displayed.
+    let drive_root = format!("{}\\", drive.trim_end_matches('\\'));
+    let escaped_label = label.replace('\'', "''");
+    let ps_script = format!(
+        "$ns = (New-Object -ComObject Shell.Application).NameSpace('{}'); if ($ns) {{ $ns.Self.Name = '{}' }}",
+        drive_root, escaped_label
     );
-    let _ = Command::new("reg")
-        .args(["add", &key, "/v", "_LabelFromReg", "/t", "REG_SZ", "/d", label, "/f"])
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
+
+    // 2. Registry fallback under MountPoints2
+    let keys = [
+        format!(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{}#DavWWWRoot#{}",
+            port, SHARE_NAME
+        ),
+        format!(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{}#{}",
+            port, SHARE_NAME
+        ),
+    ];
+    for key in &keys {
+        let _ = Command::new("reg")
+            .args([
+                "add",
+                key,
+                "/v",
+                "_LabelFromReg",
+                "/t",
+                "REG_SZ",
+                "/d",
+                label,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
 }
 
 fn clear_explorer_drive_label(port: u16) {
-    let key = format!(
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{}#{}",
-        port, SHARE_NAME
-    );
-    let _ = Command::new("reg")
-        .args(["delete", &key, "/f"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    let keys = [
+        format!(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{}#DavWWWRoot#{}",
+            port, SHARE_NAME
+        ),
+        format!(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{}#{}",
+            port, SHARE_NAME
+        ),
+    ];
+    for key in &keys {
+        let _ = Command::new("reg")
+            .args(["delete", key, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
 }
 
 fn decode_req_path(raw_url: &str) -> String {

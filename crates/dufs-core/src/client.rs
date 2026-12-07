@@ -103,6 +103,7 @@ impl DufsClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(TRANSFER_TIMEOUT)
             .pool_max_idle_per_host(4)
+            .no_proxy()
             .build()?;
 
         let user = username.unwrap_or_default();

@@ -49,7 +49,7 @@ jobs:
           EOF
           cat > dist/deb/DEBIAN/control <<'EOF'
           Package: local-drive
-          Version: 0.1.2
+          Version: 0.1.3
           Section: net
           Priority: optional
           Architecture: amd64

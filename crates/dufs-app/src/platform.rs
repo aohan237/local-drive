@@ -23,15 +23,24 @@ pub fn file_manager_name() -> &'static str {
     }
 }
 
-pub fn install_file_manager_integration(mount_point: &Path, exe_path: &Path) -> Result<()> {
+pub fn install_file_manager_integration(
+    mount_point: &Path,
+    exe_path: &Path,
+    label: &str,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let _ = dolphin::install_dolphin_places(mount_point, "Local Drive")?;
+        let effective = if label.trim().is_empty() {
+            "Local Drive"
+        } else {
+            label.trim()
+        };
+        let _ = dolphin::install_dolphin_places(mount_point, effective)?;
         let _ = dolphin::install_dolphin_service_menu(exe_path)?;
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mount_point, exe_path);
+        let _ = (mount_point, exe_path, label);
     }
     Ok(())
 }

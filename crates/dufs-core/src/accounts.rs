@@ -31,6 +31,28 @@ pub struct AccountProfile {
     pub anonymous: bool,
 }
 
+impl AccountProfile {
+    /// Display name for UI account list (falls back to username if no remark was entered).
+    pub fn display_name(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else if !self.username.trim().is_empty() {
+            self.username.trim()
+        } else {
+            "默认账号"
+        }
+    }
+
+    /// Drive label shown in Explorer / Dolphin (uses remark if provided, otherwise default "Local Drive").
+    pub fn drive_label(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else {
+            "Local Drive"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub active_account_id: Option<String>,

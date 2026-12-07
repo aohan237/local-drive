@@ -431,6 +431,8 @@ impl MountHandle {
         &self.mount_point
     }
 
+    pub fn set_label(&self, _label: &str) {}
+
     pub fn unmount(mut self) {
         if let Some(session) = self.session.take() {
             info!("正在安全卸载 {:?}", self.mount_point);

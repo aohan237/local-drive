@@ -9,12 +9,16 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{error, info};
+
+const BUSY_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum AppAction {
     SwitchAccount(String),
     Refresh,
     VerifyAndActivateDone {
+        op_id: u64,
         profile_id: String,
         account_name: String,
         server_url: String,
@@ -23,6 +27,7 @@ pub enum AppAction {
         result: Result<(), String>,
     },
     MountDone {
+        op_id: u64,
         account_name: String,
         result: Result<MountHandle, String>,
     },
@@ -77,8 +82,12 @@ pub struct DufsDesktopApp {
     status_message: String,
     status_is_error: bool,
     busy: bool,
+    busy_since: Option<Instant>,
+    active_op_id: u64,
     using_background_service: bool,
     confirm_uninstall: bool,
+    show_log_preview: bool,
+    log_preview_text: String,
     mount_handle: Option<MountHandle>,
     #[cfg(target_os = "linux")]
     tray_handle: Option<ksni::Handle<DufsTray>>,
@@ -136,8 +145,12 @@ impl DufsDesktopApp {
             },
             status_is_error: false,
             busy: false,
+            busy_since: None,
+            active_op_id: 0,
             using_background_service,
             confirm_uninstall: false,
+            show_log_preview: false,
+            log_preview_text: String::new(),
             mount_handle: None,
             #[cfg(target_os = "linux")]
             tray_handle: None,
@@ -172,9 +185,9 @@ impl DufsDesktopApp {
     fn status_line(&self) -> String {
         if let Some(acc) = self.store.active_account() {
             if self.is_mounted() {
-                format!("已连接：{}", acc.name)
+                format!("已连接：{}", acc.display_name())
             } else {
-                format!("未连接：{}", acc.name)
+                format!("未连接：{}", acc.display_name())
             }
         } else {
             "未登录账号".to_string()
@@ -207,10 +220,10 @@ impl DufsDesktopApp {
     }
 
     /// Ensure OS file manager integration (e.g. Dolphin Places + right-click menu on Linux).
-    fn ensure_file_manager_integrated(&self) {
+    fn ensure_file_manager_integrated(&self, label: &str) {
         let mp = &self.store.config().mount_point;
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("local-drive"));
-        let _ = platform::install_file_manager_integration(mp, &exe);
+        let _ = platform::install_file_manager_integration(mp, &exe, label);
     }
 
     /// Validate credentials in a background thread; if OK, automatically save, mount/switch, and refresh Dolphin.
@@ -229,6 +242,21 @@ impl DufsDesktopApp {
         );
     }
 
+    fn begin_busy(&mut self, msg: String) -> u64 {
+        self.active_op_id = self.active_op_id.wrapping_add(1);
+        self.busy = true;
+        self.busy_since = Some(Instant::now());
+        self.set_status(msg, false);
+        self.active_op_id
+    }
+
+    fn cancel_busy(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.active_op_id = self.active_op_id.wrapping_add(1);
+        self.busy = false;
+        self.busy_since = None;
+        self.set_status(msg, is_error);
+    }
+
     fn spawn_verify_and_activate(
         &mut self,
         profile_id: String,
@@ -237,27 +265,37 @@ impl DufsDesktopApp {
         username: String,
         password: Option<String>,
     ) {
-        self.busy = true;
-        self.set_status(format!("正在连接并验证账号「{}」...", account_name), false);
+        let display = if !account_name.trim().is_empty() {
+            account_name.clone()
+        } else if !username.trim().is_empty() {
+            username.clone()
+        } else {
+            "默认账号".to_string()
+        };
+        let op_id = self.begin_busy(format!("正在连接并验证账号「{}」...", display));
 
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let user_opt = if username.trim().is_empty() {
-                None
-            } else {
-                Some(username.trim().to_string())
-            };
-            let pass_opt = if user_opt.is_some() {
-                password.clone()
-            } else {
-                None
-            };
-            let result = DufsClient::new(&server_url, user_opt, pass_opt)
-                .and_then(|c| c.test_connection())
-                .map_err(|e| e.to_string());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let user_opt = if username.trim().is_empty() {
+                    None
+                } else {
+                    Some(username.trim().to_string())
+                };
+                let pass_opt = if user_opt.is_some() {
+                    password.clone()
+                } else {
+                    None
+                };
+                DufsClient::new(&server_url, user_opt, pass_opt)
+                    .and_then(|c| c.test_connection())
+                    .map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("验证线程发生内部异常".to_string()));
 
             let _ = tx.send(AppAction::VerifyAndActivateDone {
+                op_id,
                 profile_id,
                 account_name,
                 server_url,
@@ -309,13 +347,15 @@ impl DufsDesktopApp {
         };
 
         self.form = AccountForm::from_profile(&profile, password.clone());
-        self.ensure_file_manager_integrated();
+        let drive_label = profile.drive_label().to_string();
+        let display_name = profile.display_name().to_string();
+        self.ensure_file_manager_integrated(&drive_label);
 
         // If managed by background service, notify it via IPC to hot-switch!
         if self.using_background_service {
             if send_command(&IpcCommand::SwitchAccount(profile.id.clone())).is_ok() {
                 self.set_status(
-                    format!("已自动切换至「{}」，网盘已同步刷新", profile.name),
+                    format!("已自动切换至「{}」，网盘已同步刷新", display_name),
                     false,
                 );
                 return;
@@ -332,23 +372,32 @@ impl DufsDesktopApp {
 
         if let Some(ref handle) = self.mount_handle {
             handle.vfs().switch_client(client);
+            handle.set_label(&drive_label);
             self.sync_tray();
-            self.spawn_background_refresh(profile.name);
+            self.spawn_background_refresh(display_name);
             return;
         }
 
         // Run MountHandle::mount in a background thread so UI never freezes (especially Windows `net use`)
         let vfs = Arc::new(DufsVfs::new(client));
         let mount_point = self.store.config().mount_point.clone();
-        let account_name = profile.name.clone();
+        let account_name = display_name.clone();
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
-        self.busy = true;
-        self.set_status(format!("正在后台挂载「{}」...", account_name), false);
+        let op_id = self.begin_busy(format!("正在后台挂载「{}」...", account_name));
 
         std::thread::spawn(move || {
-            let result = MountHandle::mount(vfs, &mount_point).map_err(|e| e.to_string());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MountHandle::mount(vfs, &mount_point)
+                    .map(|h| {
+                        h.set_label(&drive_label);
+                        h
+                    })
+                    .map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("挂载线程发生内部异常".to_string()));
             let _ = tx.send(AppAction::MountDone {
+                op_id,
                 account_name,
                 result,
             });
@@ -414,15 +463,8 @@ impl DufsDesktopApp {
             self.form.server_url.trim().to_string()
         };
         let username = self.form.username.trim().to_string();
-        let name = if self.form.name.trim().is_empty() {
-            if username.is_empty() {
-                "默认账号".to_string()
-            } else {
-                username.clone()
-            }
-        } else {
-            self.form.name.trim().to_string()
-        };
+        // Keep remark empty if user didn't enter one so drive uses default "Local Drive"
+        let name = self.form.name.trim().to_string();
         let profile_id = self.form.editing_id.clone().unwrap_or_default();
         let password = if username.is_empty() {
             None
@@ -434,6 +476,17 @@ impl DufsDesktopApp {
     }
 
     fn process_actions(&mut self, ctx: &egui::Context) {
+        // Watchdog: never stay stuck in busy state for more than 15 seconds
+        if self.busy {
+            if let Some(since) = self.busy_since {
+                if since.elapsed() > BUSY_WATCHDOG_TIMEOUT {
+                    self.cancel_busy("连接超时，请检查服务地址或网络后重试", true);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
+        }
+
         while let Ok(action) = self.rx.try_recv() {
             match action {
                 AppAction::SwitchAccount(key) => {
@@ -443,11 +496,12 @@ impl DufsDesktopApp {
                     let name = self
                         .store
                         .active_account()
-                        .map(|a| a.name.clone())
+                        .map(|a| a.display_name().to_string())
                         .unwrap_or_else(|| "当前账号".to_string());
                     self.spawn_background_refresh(name);
                 }
                 AppAction::VerifyAndActivateDone {
+                    op_id,
                     profile_id,
                     account_name,
                     server_url,
@@ -455,7 +509,11 @@ impl DufsDesktopApp {
                     password,
                     result,
                 } => {
+                    if op_id != self.active_op_id {
+                        continue;
+                    }
                     self.busy = false;
+                    self.busy_since = None;
                     match result {
                         Ok(()) => {
                             self.complete_activate(
@@ -467,18 +525,29 @@ impl DufsDesktopApp {
                             );
                         }
                         Err(e) => {
-                            self.set_status(
-                                format!("连接失败（未切换账号）：{}", e),
-                                true,
-                            );
+                            let msg = if self.store.active_account().is_some() {
+                                format!("连接失败（已保持当前账号不变）：{}", e)
+                            } else {
+                                format!("连接失败：{}", e)
+                            };
+                            self.set_status(msg, true);
                         }
                     }
                 }
                 AppAction::MountDone {
+                    op_id,
                     account_name,
                     result,
                 } => {
+                    if op_id != self.active_op_id {
+                        // Cancelled while mounting — immediately unmount stale handle if it succeeded
+                        if let Ok(handle) = result {
+                            handle.unmount();
+                        }
+                        continue;
+                    }
                     self.busy = false;
+                    self.busy_since = None;
                     match result {
                         Ok(handle) => {
                             self.mount_handle = Some(handle);
@@ -628,9 +697,9 @@ impl eframe::App for DufsDesktopApp {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let title = if is_active {
-                                    format!("● {}", acc.name)
+                                    format!("● {}", acc.display_name())
                                 } else {
-                                    acc.name.clone()
+                                    acc.display_name().to_string()
                                 };
                                 // Clicking account name switches directly if not already active
                                 if ui
@@ -743,29 +812,42 @@ impl eframe::App for DufsDesktopApp {
                     ui.label("备注名称：");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.form.name)
-                            .hint_text("可选，留空默认使用用户名")
+                            .hint_text("可选，填写后驱动器将显示此名称")
                             .desired_width(280.0),
                     );
                     ui.end_row();
                 });
 
             ui.add_space(16.0);
-            let btn_text = if self.busy {
-                "正在连接..."
-            } else {
-                "连接并使用"
-            };
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    egui::Button::new(egui::RichText::new(btn_text).size(15.0))
-                        .min_size(egui::vec2(140.0, 34.0)),
-                )
-                .clicked()
-                || enter_pressed
-            {
-                self.submit_form();
-            }
+            ui.horizontal(|ui| {
+                let btn_text = if self.busy {
+                    "正在连接..."
+                } else {
+                    "连接并使用"
+                };
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(egui::RichText::new(btn_text).size(15.0))
+                            .min_size(egui::vec2(140.0, 34.0)),
+                    )
+                    .clicked()
+                    || enter_pressed
+                {
+                    self.submit_form();
+                }
+                if self.busy {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("取消").size(14.0))
+                                .min_size(egui::vec2(72.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        self.cancel_busy("已取消连接", false);
+                    }
+                }
+            });
 
             {
                 ui.add_space(12.0);
@@ -821,7 +903,12 @@ impl eframe::App for DufsDesktopApp {
                             if let Err(e) = self.store.set_mount_point(new_path.clone()) {
                                 self.set_status(format!("修改失败: {}", e), true);
                             } else {
-                                self.ensure_file_manager_integrated();
+                                let label = self
+                                    .store
+                                    .active_account()
+                                    .map(|a| a.drive_label().to_string())
+                                    .unwrap_or_else(|| "Local Drive".to_string());
+                                self.ensure_file_manager_integrated(&label);
                                 if !self.using_background_service && self.is_mounted() {
                                     self.unmount();
                                     if let Some(active) = self.store.active_account().cloned() {
@@ -871,10 +958,57 @@ impl eframe::App for DufsDesktopApp {
                     });
 
                     ui.add_space(6.0);
-                    ui.small(format!(
-                        "日志目录（单文件最大 10MB，最多保留 5 个）：{}",
-                        crate::logging::default_log_dir().to_string_lossy()
-                    ));
+                    let log_dir = crate::logging::default_log_dir();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("日志目录：");
+                        if ui
+                            .link(log_dir.to_string_lossy().to_string())
+                            .on_hover_text("点击在文件管理器中打开日志目录")
+                            .clicked()
+                        {
+                            let _ = std::fs::create_dir_all(&log_dir);
+                            if let Err(e) = platform::open_in_file_manager(&log_dir) {
+                                self.set_status(format!("打开日志目录失败: {}", e), true);
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("打开日志目录").clicked() {
+                            let _ = std::fs::create_dir_all(&log_dir);
+                            if let Err(e) = platform::open_in_file_manager(&log_dir) {
+                                self.set_status(format!("打开日志目录失败: {}", e), true);
+                            }
+                        }
+                        let preview_label = if self.show_log_preview {
+                            "收起日志预览"
+                        } else {
+                            "预览最近日志"
+                        };
+                        if ui.small_button(preview_label).clicked() {
+                            self.show_log_preview = !self.show_log_preview;
+                            if self.show_log_preview {
+                                self.log_preview_text = crate::logging::read_recent_logs(80);
+                            }
+                        }
+                        if self.show_log_preview && ui.small_button("刷新日志").clicked() {
+                            self.log_preview_text = crate::logging::read_recent_logs(80);
+                        }
+                    });
+                    if self.show_log_preview {
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("log_preview_scroll")
+                            .max_height(150.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.log_preview_text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(false),
+                                );
+                            });
+                    }
 
                     ui.add_space(8.0);
                     ui.separator();

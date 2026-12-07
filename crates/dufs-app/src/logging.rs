@@ -16,6 +16,29 @@ pub fn default_log_dir() -> PathBuf {
     }
 }
 
+/// Read the last `max_lines` lines from the current log file for lightweight UI preview.
+pub fn read_recent_logs(max_lines: usize) -> String {
+    let log_path = default_log_dir().join("local-drive.log");
+    let Ok(mut file) = File::open(&log_path) else {
+        return "（暂无日志内容）".to_string();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // Read at most the last 32 KiB so preview is always instantaneous
+    let start = len.saturating_sub(32 * 1024);
+    use std::io::{Read, Seek, SeekFrom};
+    let _ = file.seek(SeekFrom::Start(start));
+    let mut buf = String::new();
+    let _ = file.read_to_string(&mut buf);
+    let lines: Vec<&str> = buf.lines().collect();
+    let skip = lines.len().saturating_sub(max_lines);
+    let tail = lines[skip..].join("\n");
+    if tail.trim().is_empty() {
+        "（暂无日志内容）".to_string()
+    } else {
+        tail
+    }
+}
+
 struct RotatingFileInner {
     log_path: PathBuf,
     file: File,

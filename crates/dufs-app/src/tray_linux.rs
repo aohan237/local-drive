@@ -103,9 +103,9 @@ impl Tray for DufsTray {
                     let is_active = self.snapshot.active_account_id.as_deref() == Some(&acc.id);
                     let id = acc.id.clone();
                     let label = if acc.anonymous {
-                        format!("{} (匿名)", acc.name)
+                        format!("{} (匿名)", acc.display_name())
                     } else {
-                        format!("{} ({})", acc.name, acc.username)
+                        format!("{} ({})", acc.display_name(), acc.username)
                     };
                     CheckmarkItem {
                         label,

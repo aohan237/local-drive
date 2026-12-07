@@ -361,19 +361,24 @@ impl MountHandle {
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| anyhow::anyhow!("启动本地 NFSv3 服务超时"))??;
 
-        // `soft,timeo=20,retrans=2` guarantees Finder never freezes if network/server stalls
+        // `soft,timeo=20,retrans=2,noresvport` guarantees non-root mount and Finder never freezes
         let opts = format!(
-            "nolocks,vers=3,tcp,rsize=131072,wsize=131072,soft,timeo=20,retrans=2,port={0},mountport={0}",
+            "nolocks,vers=3,tcp,noresvport,rsize=131072,wsize=131072,soft,timeo=20,retrans=2,port={0},mountport={0}",
             port
         );
-        let status = Command::new("mount_nfs")
+        let output = Command::new("mount_nfs")
             .args(["-o", &opts, "127.0.0.1:/"])
             .arg(mount_point)
-            .status()?;
+            .output()?;
 
-        if !status.success() {
+        if !output.status.success() {
             stop.store(true, Ordering::Relaxed);
-            anyhow::bail!("mount_nfs 挂载失败（退出码 {:?}）", status.code());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!(
+                "mount_nfs 挂载失败（退出码 {:?}）: {}",
+                output.status.code(),
+                stderr.trim()
+            );
         }
 
         info!("macOS NFSv3 挂载成功: {:?}", mount_point);
@@ -392,6 +397,8 @@ impl MountHandle {
     pub fn mount_point(&self) -> &Path {
         &self.mount_point
     }
+
+    pub fn set_label(&self, _label: &str) {}
 
     pub fn unmount(mut self) {
         if self.mounted {

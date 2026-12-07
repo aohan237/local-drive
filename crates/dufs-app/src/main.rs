@@ -315,9 +315,10 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
     let mp = mountpoint.unwrap_or_else(|| store.config().mount_point.clone());
     let vfs = Arc::new(DufsVfs::new(client));
     let handle = MountHandle::mount(vfs.clone(), &mp)?;
+    handle.set_label(profile.drive_label());
 
     if let Ok(exe) = std::env::current_exe() {
-        let _ = platform::install_file_manager_integration(&mp, &exe);
+        let _ = platform::install_file_manager_integration(&mp, &exe, profile.drive_label());
     }
     println!(
         "已挂载 Local Drive：账号「{}」 -> {:?}（按 Ctrl+C 卸载退出）",

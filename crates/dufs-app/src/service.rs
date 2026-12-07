@@ -280,7 +280,12 @@ pub fn install_user_service() -> Result<PathBuf> {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
 </dict>
 </plist>
 "#,
