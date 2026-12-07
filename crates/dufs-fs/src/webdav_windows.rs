@@ -2,6 +2,7 @@ use crate::vfs::{is_trash_path, DufsVfs};
 use dufs_core::{DufsError, RemoteEntry};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,10 @@ use std::time::{Duration, SystemTime};
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 use tracing::{debug, info, warn};
 use url::Url;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SHARE_NAME: &str = "LocalDrive";
+const DISPLAY_LABEL: &str = "Local Drive";
 
 const HREF_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -23,6 +28,7 @@ const HREF_ENCODE_SET: &AsciiSet = &CONTROLS
 pub struct MountHandle {
     vfs: Arc<DufsVfs>,
     mount_point: PathBuf,
+    port: u16,
     stop: Arc<AtomicBool>,
     mounted: bool,
 }
@@ -47,7 +53,7 @@ impl MountHandle {
         let vfs_bg = vfs.clone();
 
         std::thread::spawn(move || {
-            info!("Windows 本地 WebDAV 代理已启动: http://127.0.0.1:{}", port);
+            info!("Windows 本地 WebDAV 代理已启动: http://127.0.0.1:{}/{}", port, SHARE_NAME);
             while !stop_bg.load(Ordering::Relaxed) {
                 match server.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(req)) => {
@@ -63,10 +69,11 @@ impl MountHandle {
             }
         });
 
-        // Map local loopback WebDAV to Windows drive letter via built-in WebClient (no third-party driver!)
-        let url = format!("http://127.0.0.1:{}", port);
+        // Map local loopback WebDAV under `/LocalDrive` so Explorer shows `Local Drive (Z:)` instead of `DavWWWRoot`
+        let url = format!("http://127.0.0.1:{}/{}", port, SHARE_NAME);
         let status = Command::new("net")
             .args(["use", &drive, &url, "/persistent:no"])
+            .creation_flags(CREATE_NO_WINDOW)
             .status()?;
 
         if !status.success() {
@@ -77,10 +84,14 @@ impl MountHandle {
             );
         }
 
+        // Set friendly Explorer drive label ("Local Drive") in user registry
+        set_explorer_drive_label(port, DISPLAY_LABEL);
+
         info!("Windows 资源管理器盘符映射成功: {} -> {}", drive, url);
         Ok(Self {
             vfs,
             mount_point: PathBuf::from(drive),
+            port,
             stop,
             mounted: true,
         })
@@ -98,6 +109,7 @@ impl MountHandle {
         if self.mounted {
             self.mounted = false;
             let _ = unmap_windows_drive(&self.mount_point.to_string_lossy());
+            clear_explorer_drive_label(self.port);
             self.stop.store(true, Ordering::Relaxed);
         }
     }
@@ -108,6 +120,7 @@ impl Drop for MountHandle {
         if self.mounted {
             self.mounted = false;
             let _ = unmap_windows_drive(&self.mount_point.to_string_lossy());
+            clear_explorer_drive_label(self.port);
             self.stop.store(true, Ordering::Relaxed);
         }
     }
@@ -127,18 +140,49 @@ fn normalize_windows_drive(path: &Path) -> String {
 fn unmap_windows_drive(drive: &str) -> std::io::Result<()> {
     let _ = Command::new("net")
         .args(["use", drive, "/delete", "/y"])
+        .creation_flags(CREATE_NO_WINDOW)
         .status()?;
     Ok(())
+}
+
+fn set_explorer_drive_label(port: u16, label: &str) {
+    let key = format!(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{}#{}",
+        port, SHARE_NAME
+    );
+    let _ = Command::new("reg")
+        .args(["add", &key, "/v", "_LabelFromReg", "/t", "REG_SZ", "/d", label, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+fn clear_explorer_drive_label(port: u16) {
+    let key = format!(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{}#{}",
+        port, SHARE_NAME
+    );
+    let _ = Command::new("reg")
+        .args(["delete", &key, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
 fn decode_req_path(raw_url: &str) -> String {
     let path_only = raw_url.split('?').next().unwrap_or("/");
     let decoded = percent_decode_str(path_only).decode_utf8_lossy().to_string();
     let trimmed = decoded.trim_matches('/');
-    if trimmed.is_empty() {
+    // Strip the virtual share prefix "/LocalDrive" if present
+    let stripped = if trimmed.eq_ignore_ascii_case(SHARE_NAME) {
+        ""
+    } else if let Some(rest) = trimmed.strip_prefix(&format!("{}/", SHARE_NAME)) {
+        rest
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
         "/".to_string()
     } else {
-        format!("/{}", trimmed)
+        format!("/{}", stripped)
     }
 }
 
@@ -338,10 +382,11 @@ fn respond_error(req: Request, err: &DufsError) {
 
 fn encode_href(path: &str, is_dir: bool) -> String {
     let clean = path.trim_matches('/');
+    let mut out = format!("/{}", SHARE_NAME);
     if clean.is_empty() {
-        return "/".to_string();
+        out.push('/');
+        return out;
     }
-    let mut out = String::new();
     for seg in clean.split('/') {
         if seg.is_empty() {
             continue;

@@ -1,7 +1,10 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 #[cfg(target_os = "linux")]
 mod dolphin;
 mod gui;
 mod ipc;
+mod logging;
 mod platform;
 mod service;
 #[cfg(target_os = "linux")]
@@ -132,12 +135,7 @@ enum DolphinCmd {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    logging::init_logging();
 
     let cli = Cli::parse();
 

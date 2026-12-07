@@ -11,7 +11,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use tracing::{error, info};
 
-#[derive(Debug, Clone)]
 pub enum AppAction {
     SwitchAccount(String),
     Refresh,
@@ -22,6 +21,10 @@ pub enum AppAction {
         username: String,
         password: Option<String>,
         result: Result<(), String>,
+    },
+    MountDone {
+        account_name: String,
+        result: Result<MountHandle, String>,
     },
     RefreshDone {
         account_name: String,
@@ -334,19 +337,23 @@ impl DufsDesktopApp {
             return;
         }
 
+        // Run MountHandle::mount in a background thread so UI never freezes (especially Windows `net use`)
         let vfs = Arc::new(DufsVfs::new(client));
         let mount_point = self.store.config().mount_point.clone();
-        match MountHandle::mount(vfs, &mount_point) {
-            Ok(handle) => {
-                self.mount_handle = Some(handle);
-                self.sync_tray();
-                self.spawn_background_refresh(profile.name);
-            }
-            Err(e) => {
-                self.set_status(format!("挂载失败: {}", e), true);
-                self.sync_tray();
-            }
-        }
+        let account_name = profile.name.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.busy = true;
+        self.set_status(format!("正在后台挂载「{}」...", account_name), false);
+
+        std::thread::spawn(move || {
+            let result = MountHandle::mount(vfs, &mount_point).map_err(|e| e.to_string());
+            let _ = tx.send(AppAction::MountDone {
+                account_name,
+                result,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn spawn_background_refresh(&mut self, account_name: String) {
@@ -464,6 +471,23 @@ impl DufsDesktopApp {
                                 format!("连接失败（未切换账号）：{}", e),
                                 true,
                             );
+                        }
+                    }
+                }
+                AppAction::MountDone {
+                    account_name,
+                    result,
+                } => {
+                    self.busy = false;
+                    match result {
+                        Ok(handle) => {
+                            self.mount_handle = Some(handle);
+                            self.sync_tray();
+                            self.spawn_background_refresh(account_name);
+                        }
+                        Err(e) => {
+                            self.set_status(format!("挂载失败: {}", e), true);
+                            self.sync_tray();
                         }
                     }
                 }
@@ -604,7 +628,7 @@ impl eframe::App for DufsDesktopApp {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let title = if is_active {
-                                    format!("✓ {}", acc.name)
+                                    format!("● {}", acc.name)
                                 } else {
                                     acc.name.clone()
                                 };
@@ -845,6 +869,12 @@ impl eframe::App for DufsDesktopApp {
                             }
                         }
                     });
+
+                    ui.add_space(6.0);
+                    ui.small(format!(
+                        "日志目录（单文件最大 10MB，最多保留 5 个）：{}",
+                        crate::logging::default_log_dir().to_string_lossy()
+                    ));
 
                     ui.add_space(8.0);
                     ui.separator();
