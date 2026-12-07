@@ -73,7 +73,7 @@ jobs:
             arch_name: arm64
           - target: x86_64-apple-darwin
             arch_name: x86_64
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
