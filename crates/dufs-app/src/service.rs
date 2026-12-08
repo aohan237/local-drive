@@ -459,9 +459,9 @@ pub fn uninstall_user_service() -> Result<()> {
 /// remove start menu / autostart entries, optionally purge saved accounts/passwords, and delete binary.
 pub fn uninstall_everything(purge_config: bool) -> Result<()> {
     let mp = current_configured_mount_point();
+    let _ = crate::platform::uninstall_file_manager_integration(Some(&mp));
     let _ = uninstall_user_service();
     force_cleanup_mount(&mp);
-    let _ = crate::platform::uninstall_file_manager_integration();
 
     #[cfg(target_os = "linux")]
     let _ = uninstall_desktop_entry();

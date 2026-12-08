@@ -229,11 +229,14 @@ impl DufsDesktopApp {
         platform::resolve_mount_point(&self.store.config().mount_point, label)
     }
 
-    /// Ensure OS file manager integration (e.g. Dolphin Places + right-click menu on Linux).
+    /// Ensure OS file manager sidebar integration in a background thread so UI never blocks.
     fn ensure_file_manager_integrated(&self, label: &str) {
         let mp = platform::resolve_mount_point(&self.store.config().mount_point, label);
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("local-drive"));
-        let _ = platform::install_file_manager_integration(&mp, &exe, label);
+        let label_owned = label.to_string();
+        std::thread::spawn(move || {
+            let _ = platform::install_file_manager_integration(&mp, &exe, &label_owned);
+        });
     }
 
     /// Validate credentials in a background thread; if OK, automatically save, mount/switch, and refresh Dolphin.
@@ -569,7 +572,14 @@ impl DufsDesktopApp {
                     self.busy_since = None;
                     match result {
                         Ok(handle) => {
+                            let label = self
+                                .store
+                                .active_account()
+                                .map(|a| a.drive_label().to_string())
+                                .unwrap_or_else(|| "Local Drive".to_string());
                             self.mount_handle = Some(handle);
+                            // Pin to Dolphin Places / macOS Finder Favorites / Windows Quick Access after mount exists
+                            self.ensure_file_manager_integrated(&label);
                             self.sync_tray();
                             self.spawn_background_refresh(account_name);
                         }
@@ -771,12 +781,16 @@ impl eframe::App for DufsDesktopApp {
                                 self.form = AccountForm::new_blank();
                             }
                             if self.store.list_accounts().is_empty() {
+                                let mp = platform::resolve_mount_point(
+                                    &self.store.config().mount_point,
+                                    removed.drive_label(),
+                                );
+                                let _ = platform::uninstall_file_manager_integration(Some(&mp));
                                 self.unmount();
                                 if self.using_background_service {
                                     let _ = service::stop_user_service();
                                     self.using_background_service = false;
                                 }
-                                let _ = platform::uninstall_file_manager_integration();
                             }
                             self.set_status(format!("已删除账号「{}」", removed.display_name()), false);
                             self.sync_tray();
