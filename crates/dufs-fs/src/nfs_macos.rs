@@ -6,25 +6,97 @@ use nfsserve::nfs::{
 };
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tempfile::NamedTempFile;
 use tracing::{debug, error, info};
+
+/// Synthetic inode base for macOS Finder ephemeral metadata files (`._*`, `.DS_Store`).
+/// They succeed in RAM so Finder never aborts drag-and-drop, while NEVER polluting remote `dufs`.
+const EPHEMERAL_INO_BASE: u64 = 1 << 60;
+const IDLE_FLUSH_DELAY: Duration = Duration::from_millis(600);
+
+struct PendingWrite {
+    remote_path: String,
+    temp_file: NamedTempFile,
+    size: u64,
+    dirty: bool,
+    last_write: Instant,
+}
+
+struct EphemeralFile {
+    ino: u64,
+    data: Vec<u8>,
+    modified: SystemTime,
+}
+
+struct EphemeralStore {
+    next_ino: AtomicU64,
+    key_to_ino: HashMap<(u64, String), u64>,
+    files: HashMap<u64, EphemeralFile>,
+}
+
+impl EphemeralStore {
+    fn new() -> Self {
+        Self {
+            next_ino: AtomicU64::new(EPHEMERAL_INO_BASE),
+            key_to_ino: HashMap::new(),
+            files: HashMap::new(),
+        }
+    }
+
+    fn is_ephemeral_name(name: &str) -> bool {
+        name == ".DS_Store" || name.starts_with("._")
+    }
+
+    fn is_ephemeral_ino(ino: u64) -> bool {
+        ino >= EPHEMERAL_INO_BASE
+    }
+
+    fn get_or_create(&mut self, dirid: u64, name: &str) -> u64 {
+        let key = (dirid, name.to_string());
+        if let Some(&ino) = self.key_to_ino.get(&key) {
+            return ino;
+        }
+        let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+        self.key_to_ino.insert(key, ino);
+        self.files.insert(
+            ino,
+            EphemeralFile {
+                ino,
+                data: Vec::new(),
+                modified: SystemTime::now(),
+            },
+        );
+        ino
+    }
+}
 
 struct DufsNfsFs {
     vfs: Arc<DufsVfs>,
+    pending: Arc<Mutex<HashMap<fileid3, PendingWrite>>>,
+    ephemeral: Mutex<EphemeralStore>,
     uid: u32,
     gid: u32,
 }
 
 impl DufsNfsFs {
-    fn new(vfs: Arc<DufsVfs>) -> Self {
+    fn new(vfs: Arc<DufsVfs>, pending: Arc<Mutex<HashMap<fileid3, PendingWrite>>>) -> Self {
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
-        Self { vfs, uid, gid }
+        Self {
+            vfs,
+            pending,
+            ephemeral: Mutex::new(EphemeralStore::new()),
+            uid,
+            gid,
+        }
     }
 
     fn to_fattr(&self, meta: &NodeMeta) -> fattr3 {
@@ -58,6 +130,32 @@ impl DufsNfsFs {
         }
     }
 
+    fn ephemeral_fattr(&self, f: &EphemeralFile) -> fattr3 {
+        let dur = f
+            .modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let ts = nfstime3 {
+            seconds: dur.as_secs().min(u32::MAX as u64) as u32,
+            nseconds: dur.subsec_nanos(),
+        };
+        fattr3 {
+            ftype: ftype3::NF3REG,
+            mode: 0o644,
+            nlink: 1,
+            uid: self.uid,
+            gid: self.gid,
+            size: f.data.len() as u64,
+            used: f.data.len() as u64,
+            rdev: specdata3::default(),
+            fsid: 1,
+            fileid: f.ino,
+            atime: ts,
+            mtime: ts,
+            ctime: ts,
+        }
+    }
+
     fn map_err(e: &DufsError) -> nfsstat3 {
         match e {
             DufsError::NotFound(_) => nfsstat3::NFS3ERR_NOENT,
@@ -67,6 +165,39 @@ impl DufsNfsFs {
             _ => nfsstat3::NFS3ERR_IO,
         }
     }
+}
+
+/// Flush a single pending write buffer to remote `dufs` via streaming HTTP PUT.
+fn flush_pending_id(
+    vfs: &DufsVfs,
+    pending: &Mutex<HashMap<fileid3, PendingWrite>>,
+    id: fileid3,
+) -> Result<(), DufsError> {
+    let upload_info = {
+        let mut map = pending.lock().unwrap();
+        let Some(pw) = map.get_mut(&id) else {
+            return Ok(());
+        };
+        if !pw.dirty {
+            return Ok(());
+        }
+        pw.temp_file.as_file_mut().flush()?;
+        pw.dirty = false;
+        (pw.remote_path.clone(), pw.temp_file.path().to_path_buf())
+    };
+
+    let (remote_path, local_path) = upload_info;
+    let client = vfs.client();
+    if let Err(e) = client.upload_file(&remote_path, &local_path) {
+        // Mark dirty again on failure so next attempt can retry
+        if let Some(pw) = pending.lock().unwrap().get_mut(&id) {
+            pw.dirty = true;
+        }
+        return Err(e);
+    }
+    vfs.invalidate_parent_dir(&remote_path);
+    debug!("macOS NFS 延迟上传完成: {}", remote_path);
+    Ok(())
 }
 
 #[async_trait]
@@ -81,6 +212,15 @@ impl NFSFileSystem for DufsNfsFs {
 
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
         let name = std::str::from_utf8(filename).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+        if EphemeralStore::is_ephemeral_name(name) {
+            let eph = self.ephemeral.lock().unwrap();
+            return eph
+                .key_to_ino
+                .get(&(dirid, name.to_string()))
+                .copied()
+                .ok_or(nfsstat3::NFS3ERR_NOENT);
+        }
+
         let vfs = self.vfs.clone();
         let name_owned = name.to_string();
         let res = tokio::task::spawn_blocking(move || vfs.lookup(dirid, &name_owned))
@@ -96,12 +236,48 @@ impl NFSFileSystem for DufsNfsFs {
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
+        if EphemeralStore::is_ephemeral_ino(id) {
+            let eph = self.ephemeral.lock().unwrap();
+            let f = eph.files.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            return Ok(self.ephemeral_fattr(f));
+        }
         let meta = self.vfs.getattr(id).map_err(|e| Self::map_err(&e))?;
         Ok(self.to_fattr(&meta))
     }
 
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
+        if EphemeralStore::is_ephemeral_ino(id) {
+            let mut eph = self.ephemeral.lock().unwrap();
+            let f = eph.files.get_mut(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            if let nfsserve::nfs::set_size3::size(new_size) = setattr.size {
+                f.data.resize(new_size as usize, 0);
+            }
+            f.modified = SystemTime::now();
+            return Ok(self.ephemeral_fattr(f));
+        }
+
         if let nfsserve::nfs::set_size3::size(new_size) = setattr.size {
+            let mut handled = false;
+            {
+                let mut map = self.pending.lock().unwrap();
+                if let Some(pw) = map.get_mut(&id) {
+                    pw.temp_file
+                        .as_file_mut()
+                        .set_len(new_size)
+                        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                    pw.size = new_size;
+                    pw.dirty = true;
+                    pw.last_write = Instant::now();
+                    handled = true;
+                }
+            }
+            if handled {
+                let meta = self
+                    .vfs
+                    .update_node_size(id, new_size)
+                    .map_err(|e| Self::map_err(&e))?;
+                return Ok(self.to_fattr(&meta));
+            }
             let vfs = self.vfs.clone();
             let meta = tokio::task::spawn_blocking(move || vfs.truncate(id, new_size))
                 .await
@@ -109,6 +285,24 @@ impl NFSFileSystem for DufsNfsFs {
                 .map_err(|e| Self::map_err(&e))?;
             return Ok(self.to_fattr(&meta));
         }
+
+        // Finder calls setattr (mtime/mode) right after finishing all WRITE chunks — flush now!
+        let has_dirty = self
+            .pending
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|p| p.dirty)
+            .unwrap_or(false);
+        if has_dirty {
+            let vfs = self.vfs.clone();
+            let pending = self.pending.clone();
+            tokio::task::spawn_blocking(move || flush_pending_id(&vfs, &pending, id))
+                .await
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                .map_err(|e| Self::map_err(&e))?;
+        }
+
         let meta = self.vfs.getattr(id).map_err(|e| Self::map_err(&e))?;
         Ok(self.to_fattr(&meta))
     }
@@ -119,6 +313,30 @@ impl NFSFileSystem for DufsNfsFs {
         offset: u64,
         count: u32,
     ) -> Result<(Vec<u8>, bool), nfsstat3> {
+        if EphemeralStore::is_ephemeral_ino(id) {
+            let eph = self.ephemeral.lock().unwrap();
+            let f = eph.files.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            let start = (offset as usize).min(f.data.len());
+            let end = (start + count as usize).min(f.data.len());
+            let eof = end >= f.data.len();
+            return Ok((f.data[start..end].to_vec(), eof));
+        }
+
+        // If the file is currently buffered locally, read from its temp file
+        {
+            let mut map = self.pending.lock().unwrap();
+            if let Some(pw) = map.get_mut(&id) {
+                let f = pw.temp_file.as_file_mut();
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                let mut buf = vec![0u8; count as usize];
+                let n = f.read(&mut buf).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                buf.truncate(n);
+                let eof = offset + (n as u64) >= pw.size || n == 0;
+                return Ok((buf, eof));
+            }
+        }
+
         let vfs = self.vfs.clone();
         let (data, eof) = tokio::task::spawn_blocking(move || {
             let meta = vfs.getattr(id)?;
@@ -136,17 +354,70 @@ impl NFSFileSystem for DufsNfsFs {
     }
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
-        let vfs = self.vfs.clone();
-        let bytes = data.to_vec();
-        let meta = tokio::task::spawn_blocking(move || {
-            let fh = vfs.open(id, true, false)?;
-            let _ = vfs.write(id, fh, offset, &bytes)?;
-            vfs.release(id, fh)?;
-            vfs.getattr(id)
-        })
-        .await
-        .map_err(|_| nfsstat3::NFS3ERR_IO)?
-        .map_err(|e| Self::map_err(&e))?;
+        if EphemeralStore::is_ephemeral_ino(id) {
+            let mut eph = self.ephemeral.lock().unwrap();
+            let f = eph.files.get_mut(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            let end = offset as usize + data.len();
+            if end > f.data.len() {
+                f.data.resize(end, 0);
+            }
+            f.data[offset as usize..end].copy_from_slice(data);
+            f.modified = SystemTime::now();
+            return Ok(self.ephemeral_fattr(f));
+        }
+
+        // Ensure a local PendingWrite buffer exists (download existing file once if editing an existing file)
+        let needs_init = !self.pending.lock().unwrap().contains_key(&id);
+        if needs_init {
+            let vfs = self.vfs.clone();
+            let pending = self.pending.clone();
+            tokio::task::spawn_blocking(move || {
+                let meta = vfs.getattr(id)?;
+                let mut temp = NamedTempFile::new()?;
+                if meta.size > 0 {
+                    if let Err(e) = vfs.client().download_to_writer(&meta.path, temp.as_file_mut()) {
+                        if !matches!(e, DufsError::NotFound(_)) {
+                            return Err(e);
+                        }
+                    }
+                    temp.as_file_mut().flush()?;
+                }
+                let mut map = pending.lock().unwrap();
+                map.entry(id).or_insert(PendingWrite {
+                    remote_path: meta.path,
+                    temp_file: temp,
+                    size: meta.size,
+                    dirty: false,
+                    last_write: Instant::now(),
+                });
+                Ok::<_, DufsError>(())
+            })
+            .await
+            .map_err(|_| nfsstat3::NFS3ERR_IO)?
+            .map_err(|e| Self::map_err(&e))?;
+        }
+
+        // Coalesced local write (<0.1ms per chunk — never blocks NFSv3!)
+        let new_size = {
+            let mut map = self.pending.lock().unwrap();
+            let pw = map.get_mut(&id).ok_or(nfsstat3::NFS3ERR_IO)?;
+            let f = pw.temp_file.as_file_mut();
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            f.write_all(data).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            let end = offset + data.len() as u64;
+            if end > pw.size {
+                pw.size = end;
+            }
+            pw.dirty = true;
+            pw.last_write = Instant::now();
+            pw.size
+        };
+
+        let meta = self
+            .vfs
+            .update_node_size(id, new_size)
+            .map_err(|e| Self::map_err(&e))?;
         Ok(self.to_fattr(&meta))
     }
 
@@ -159,15 +430,32 @@ impl NFSFileSystem for DufsNfsFs {
         let name = std::str::from_utf8(filename)
             .map_err(|_| nfsstat3::NFS3ERR_INVAL)?
             .to_string();
-        let vfs = self.vfs.clone();
-        let meta = tokio::task::spawn_blocking(move || {
-            let (meta, fh) = vfs.create(dirid, &name)?;
-            vfs.release(meta.ino, fh)?;
-            Ok::<_, DufsError>(meta)
-        })
-        .await
-        .map_err(|_| nfsstat3::NFS3ERR_IO)?
-        .map_err(|e| Self::map_err(&e))?;
+
+        if EphemeralStore::is_ephemeral_name(&name) {
+            let mut eph = self.ephemeral.lock().unwrap();
+            let ino = eph.get_or_create(dirid, &name);
+            let f = eph.files.get(&ino).unwrap();
+            return Ok((ino, self.ephemeral_fattr(f)));
+        }
+
+        let meta = self
+            .vfs
+            .alloc_pending_file(dirid, &name)
+            .map_err(|e| Self::map_err(&e))?;
+        let temp = NamedTempFile::new().map_err(|_| nfsstat3::NFS3ERR_IO)?;
+        {
+            let mut map = self.pending.lock().unwrap();
+            map.insert(
+                meta.ino,
+                PendingWrite {
+                    remote_path: meta.path.clone(),
+                    temp_file: temp,
+                    size: 0,
+                    dirty: true,
+                    last_write: Instant::now(),
+                },
+            );
+        }
         Ok((meta.ino, self.to_fattr(&meta)))
     }
 
@@ -200,6 +488,19 @@ impl NFSFileSystem for DufsNfsFs {
         let name = std::str::from_utf8(filename)
             .map_err(|_| nfsstat3::NFS3ERR_INVAL)?
             .to_string();
+        if EphemeralStore::is_ephemeral_name(&name) {
+            let mut eph = self.ephemeral.lock().unwrap();
+            if let Some(ino) = eph.key_to_ino.remove(&(dirid, name)) {
+                eph.files.remove(&ino);
+            }
+            return Ok(());
+        }
+
+        // Drop any pending write buffer for this file if present
+        if let Ok(meta) = self.vfs.lookup(dirid, &name) {
+            self.pending.lock().unwrap().remove(&meta.ino);
+        }
+
         let vfs = self.vfs.clone();
         tokio::task::spawn_blocking(move || vfs.unlink(dirid, &name))
             .await
@@ -220,6 +521,20 @@ impl NFSFileSystem for DufsNfsFs {
         let to = std::str::from_utf8(to_filename)
             .map_err(|_| nfsstat3::NFS3ERR_INVAL)?
             .to_string();
+
+        if EphemeralStore::is_ephemeral_name(&from) || EphemeralStore::is_ephemeral_name(&to) {
+            return Ok(());
+        }
+
+        // Flush source file before renaming if it has pending writes
+        if let Ok(meta) = self.vfs.lookup(from_dirid, &from) {
+            let vfs = self.vfs.clone();
+            let pending = self.pending.clone();
+            let ino = meta.ino;
+            let _ = tokio::task::spawn_blocking(move || flush_pending_id(&vfs, &pending, ino)).await;
+            self.pending.lock().unwrap().remove(&ino);
+        }
+
         let vfs = self.vfs.clone();
         tokio::task::spawn_blocking(move || vfs.rename(from_dirid, &from, to_dirid, &to))
             .await
@@ -312,8 +627,38 @@ impl MountHandle {
         fs::create_dir_all(mount_point)?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(Mutex::new(HashMap::<fileid3, PendingWrite>::new()));
+
+        // Background idle flusher: uploads any pending writes after 600ms of inactivity
+        {
+            let vfs_flusher = vfs.clone();
+            let pending_flusher = pending.clone();
+            let stop_flusher = stop.clone();
+            std::thread::spawn(move || {
+                while !stop_flusher.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let due_ids: Vec<fileid3> = {
+                        let map = pending_flusher.lock().unwrap();
+                        map.iter()
+                            .filter(|(_, pw)| pw.dirty && pw.last_write.elapsed() >= IDLE_FLUSH_DELAY)
+                            .map(|(&id, _)| id)
+                            .collect()
+                    };
+                    for id in due_ids {
+                        if let Err(e) = flush_pending_id(&vfs_flusher, &pending_flusher, id) {
+                            error!("macOS 后台延迟上传失败 (ino={}): {}", id, e);
+                        }
+                    }
+                    // Evict clean buffers idle for > 30s to keep disk/RAM lightweight
+                    let mut map = pending_flusher.lock().unwrap();
+                    map.retain(|_, pw| pw.dirty || pw.last_write.elapsed() < Duration::from_secs(30));
+                }
+            });
+        }
+
         let (port_tx, port_rx) = std::sync::mpsc::channel::<anyhow::Result<u16>>();
         let vfs_server = vfs.clone();
+        let pending_server = pending.clone();
         let stop_server = stop.clone();
 
         std::thread::spawn(move || {
@@ -330,7 +675,7 @@ impl MountHandle {
             };
 
             rt.block_on(async move {
-                let nfs_fs = DufsNfsFs::new(vfs_server);
+                let nfs_fs = DufsNfsFs::new(vfs_server, pending_server);
                 let listener = match NFSTcpListener::bind("127.0.0.1:0", nfs_fs).await {
                     Ok(l) => l,
                     Err(e) => {

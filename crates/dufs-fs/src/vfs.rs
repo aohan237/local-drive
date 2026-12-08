@@ -337,6 +337,45 @@ impl DufsVfs {
         Ok(items)
     }
 
+    /// Allocate a local inode for a newly created file without immediately uploading it.
+    pub fn alloc_pending_file(&self, parent_ino: u64, name: &str) -> Result<NodeMeta, DufsError> {
+        let parent_path = {
+            let state = self.state.lock().unwrap();
+            state
+                .ino_to_node
+                .get(&parent_ino)
+                .map(|n| n.path.clone())
+                .ok_or_else(|| DufsError::NotFound(format!("parent ino={}", parent_ino)))?
+        };
+        let child_path = join_remote_path(&parent_path, name);
+        if is_trash_path(&child_path) {
+            return Err(DufsError::Forbidden("远端网盘禁止创建系统垃圾文件".to_string()));
+        }
+        let mut state = self.state.lock().unwrap();
+        state.dir_cache.remove(&parent_ino);
+        Ok(state.alloc_local_node(child_path, false))
+    }
+
+    /// Update cached node size & mtime in memory (used by buffered write backends like macOS NFSv3).
+    pub fn update_node_size(&self, ino: u64, new_size: u64) -> Result<NodeMeta, DufsError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(node) = state.ino_to_node.get_mut(&ino) {
+            node.size = new_size;
+            node.modified = SystemTime::now();
+            return Ok(node.clone());
+        }
+        Err(DufsError::NotFound(format!("ino={}", ino)))
+    }
+
+    /// Invalidate cached directory listing for the parent of `remote_path`.
+    pub fn invalidate_parent_dir(&self, remote_path: &str) {
+        let parent_path = parent_remote_path(remote_path);
+        let mut state = self.state.lock().unwrap();
+        if let Some(&parent_ino) = state.path_to_ino.get(&parent_path) {
+            state.dir_cache.remove(&parent_ino);
+        }
+    }
+
     pub fn open(&self, ino: u64, write_mode: bool, truncate: bool) -> Result<u64, DufsError> {
         let meta = self.getattr(ino)?;
         if meta.is_dir {
