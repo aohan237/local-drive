@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use crate::dolphin;
 
 /// Resolve the effective mount path for the current platform and account drive label.
-/// On macOS, uses `~/<drive_label>` (e.g. `~/bigdata` or `~/Local Drive`) when the default
-/// mount point is configured, so Finder displays the user's custom label directly.
+/// On Linux & macOS, uses `<parent>/<drive_label>` (e.g. `~/bigdata`, or `~/LocalDrive` if blank).
+/// If `<parent>/<drive_label>` already exists as a file or non-empty local folder (and is not
+/// already our own mount), automatically falls back to `<parent>/<drive_label>_local_drive`.
 pub fn resolve_mount_point(configured: &Path, drive_label: &str) -> PathBuf {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let sanitized: String = drive_label
             .trim()
@@ -18,17 +19,59 @@ pub fn resolve_mount_point(configured: &Path, drive_label: &str) -> PathBuf {
                 other => other,
             })
             .collect();
-        let folder_name = if sanitized.is_empty() {
-            "Local Drive".to_string()
+        let folder_name = if sanitized.is_empty() || sanitized == "Local Drive" {
+            "LocalDrive".to_string()
         } else {
             sanitized
         };
         if let Some(parent) = configured.parent() {
-            return parent.join(folder_name);
+            let candidate = parent.join(&folder_name);
+            if !is_conflicting_path(&candidate) {
+                return candidate;
+            }
+            return parent.join(format!("{}_local_drive", folder_name));
         }
     }
     let _ = drive_label;
     configured.to_path_buf()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_conflicting_path(path: &Path) -> bool {
+    // If already mounted by local-drive, reuse it (not a conflict)
+    #[cfg(target_os = "linux")]
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        let p_str = path.to_string_lossy();
+        if mounts
+            .lines()
+            .any(|l| l.starts_with("local-drive ") && l.contains(&format!(" {} ", p_str)))
+        {
+            return false;
+        }
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Err(e) => {
+            // ENOENT (doesn't exist) or ENOTCONN (stale FUSE mount) -> not a conflict
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(107)
+            {
+                return false;
+            }
+            true
+        }
+        Ok(meta) => {
+            if !meta.is_dir() {
+                // Existing file or symlink -> conflict
+                return true;
+            }
+            // Empty directory -> safe to reuse; non-empty directory -> conflict!
+            match std::fs::read_dir(path) {
+                Ok(mut it) => it.next().is_some(),
+                Err(_) => true,
+            }
+        }
+    }
 }
 
 pub fn file_manager_name() -> &'static str {
@@ -125,5 +168,32 @@ pub fn notify_file_manager_refresh(mount_point: &Path) {
     #[cfg(target_os = "windows")]
     {
         let _ = mount_point;
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_remark_and_avoids_non_empty_conflict() {
+        let base = std::env::temp_dir().join(format!("ld_mp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let configured = base.join("LocalDrive");
+
+        // No conflict -> uses remark directly
+        assert_eq!(resolve_mount_point(&configured, "bigdata"), base.join("bigdata"));
+
+        // Non-empty existing directory -> falls back to `<remark>_local_drive`
+        let conflict = base.join("work");
+        std::fs::create_dir_all(&conflict).unwrap();
+        std::fs::write(conflict.join("file.txt"), b"existing").unwrap();
+        assert_eq!(
+            resolve_mount_point(&configured, "work"),
+            base.join("work_local_drive")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

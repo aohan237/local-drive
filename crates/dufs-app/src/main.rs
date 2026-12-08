@@ -352,6 +352,8 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
     let vfs_ipc = vfs.clone();
     let r_ipc = running.clone();
     let mp_ipc = mp.clone();
+    let handle = Arc::new(std::sync::Mutex::new(Some(handle)));
+    let handle_ipc = handle.clone();
     spawn_ipc_listener(move |cmd| match cmd {
         IpcCommand::SwitchAccount(key) => {
             if let Ok(mut s) = AccountStore::load() {
@@ -362,9 +364,20 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
                                 error!("热切换账号认证失败: {}", e);
                             } else {
                                 vfs_ipc.switch_client(new_client);
+                                let label = p.drive_label().to_string();
+                                if let Ok(guard) = handle_ipc.lock() {
+                                    if let Some(ref h) = *guard {
+                                        h.set_label(&label);
+                                    }
+                                }
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = platform::install_file_manager_integration(
+                                        &mp_ipc, &exe, &label,
+                                    );
+                                }
                                 let vfs_bg = vfs_ipc.clone();
                                 let mp_bg = mp_ipc.clone();
-                                let pname = p.name.clone();
+                                let pname = p.display_name().to_string();
                                 std::thread::spawn(move || match vfs_bg.refresh_and_verify() {
                                     Ok(n) => {
                                         platform::notify_file_manager_refresh(&mp_bg);
@@ -401,7 +414,11 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    handle.unmount();
+    if let Ok(mut guard) = handle.lock() {
+        if let Some(h) = guard.take() {
+            h.unmount();
+        }
+    }
     println!("已安全卸载 {:?}", mp);
     Ok(())
 }

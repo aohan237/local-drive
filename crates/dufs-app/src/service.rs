@@ -75,6 +75,30 @@ pub fn is_service_installed() -> bool {
     service_file_path().map(|p| p.exists()).unwrap_or(false)
 }
 
+/// If the background service is installed from an older binary, seamlessly upgrade it
+/// to the currently running executable so fixes take effect immediately after app update.
+pub fn upgrade_installed_service_if_needed() {
+    if !is_service_installed() {
+        return;
+    }
+    let (Ok(cur), Ok(target)) = (std::env::current_exe(), installed_binary_path()) else {
+        return;
+    };
+    let same_path = fs::canonicalize(&cur).ok() == fs::canonicalize(&target).ok();
+    if same_path {
+        return;
+    }
+    let cur_len = fs::metadata(&cur).map(|m| m.len()).unwrap_or(0);
+    let target_len = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    let cur_mtime = fs::metadata(&cur).and_then(|m| m.modified()).ok();
+    let target_mtime = fs::metadata(&target).and_then(|m| m.modified()).ok();
+    if cur_len != target_len || cur_mtime > target_mtime {
+        info!("检测到新版本客户端，正在自动升级后台服务二进制");
+        let _ = stop_user_service();
+        let _ = install_user_service();
+    }
+}
+
 pub fn is_service_active() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -165,12 +189,74 @@ pub fn start_user_service() -> Result<()> {
     Ok(())
 }
 
+fn force_cleanup_mount(mount_point: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let ok = Command::new("fusermount3")
+            .args(["-uz"])
+            .arg(mount_point)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = Command::new("fusermount")
+                .args(["-uz"])
+                .arg(mount_point)
+                .status();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ok = Command::new("umount")
+            .args(["-f"])
+            .arg(mount_point)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = Command::new("diskutil")
+                .args(["unmount", "force"])
+                .arg(mount_point)
+                .status();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let drive = mount_point
+            .to_string_lossy()
+            .trim()
+            .trim_end_matches('\\')
+            .to_string();
+        let _ = Command::new("net")
+            .args(["use", &drive, "/delete", "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+fn current_configured_mount_point() -> PathBuf {
+    if let Ok(store) = dufs_core::AccountStore::load() {
+        let raw = &store.config().mount_point;
+        let label = store
+            .active_account()
+            .map(|a| a.drive_label())
+            .unwrap_or("Local Drive");
+        crate::platform::resolve_mount_point(raw, label)
+    } else {
+        dufs_core::accounts::default_mount_point()
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn stop_user_service() -> Result<()> {
+    let mp = current_configured_mount_point();
     let _ = crate::ipc::send_command(&crate::ipc::IpcCommand::Quit);
     let _ = Command::new("systemctl")
         .args(["--user", "stop", SERVICE_NAME])
         .status();
+    force_cleanup_mount(&mp);
     Ok(())
 }
 
@@ -246,6 +332,7 @@ pub fn start_user_service() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn stop_user_service() -> Result<()> {
+    let mp = current_configured_mount_point();
     let _ = crate::ipc::send_command(&crate::ipc::IpcCommand::Quit);
     let plist_path = service_file_path()?;
     if plist_path.exists() {
@@ -254,6 +341,7 @@ pub fn stop_user_service() -> Result<()> {
             .arg(&plist_path)
             .status();
     }
+    force_cleanup_mount(&mp);
     Ok(())
 }
 
@@ -331,7 +419,9 @@ pub fn start_user_service() -> Result<()> {
 
 #[cfg(target_os = "windows")]
 pub fn stop_user_service() -> Result<()> {
+    let mp = current_configured_mount_point();
     let _ = crate::ipc::send_command(&crate::ipc::IpcCommand::Quit);
+    force_cleanup_mount(&mp);
     Ok(())
 }
 
@@ -368,7 +458,9 @@ pub fn uninstall_user_service() -> Result<()> {
 /// Complete clean uninstall: stop background service, unmount, remove file manager integration,
 /// remove start menu / autostart entries, optionally purge saved accounts/passwords, and delete binary.
 pub fn uninstall_everything(purge_config: bool) -> Result<()> {
+    let mp = current_configured_mount_point();
     let _ = uninstall_user_service();
+    force_cleanup_mount(&mp);
     let _ = crate::platform::uninstall_file_manager_integration();
 
     #[cfg(target_os = "linux")]

@@ -86,7 +86,8 @@ pub fn uninstall_dolphin_places() -> Result<()> {
 }
 
 /// Safely remove any existing `<bookmark href="...">...</bookmark>` block owned by Local Drive
-/// (matching either our `<ID>` marker or the exact `href`), taking care NEVER to match `<bookmark:icon`.
+/// (matching either our `<ID>` marker or the exact `href`), balancing nested `<bookmark ` tags
+/// so even previously corrupted/nested blocks are cleaned up completely.
 fn remove_existing_bookmark(xml: &str, match_href: Option<&str>) -> String {
     let id_marker = format!("<ID>{}</ID>", PLACE_ID);
     let href_marker = match_href.map(|h| format!("href=\"{}\"", h));
@@ -96,21 +97,42 @@ fn remove_existing_bookmark(xml: &str, match_href: Option<&str>) -> String {
 
     while let Some(rel_start) = xml[pos..].find("<bookmark ") {
         let tag_start = pos + rel_start;
-        // Include leading indentation on the `<bookmark ` line
         let line_start = xml[pos..tag_start]
             .rfind('\n')
             .map(|i| pos + i + 1)
             .unwrap_or(tag_start);
 
-        let Some(rel_end) = xml[tag_start..].find("</bookmark>") else {
-            break;
-        };
-        let mut block_end = tag_start + rel_end + "</bookmark>".len();
-        if xml[block_end..].starts_with('\n') {
-            block_end += 1;
+        // Find matching closing `</bookmark>` respecting nesting depth
+        let mut depth: usize = 1;
+        let mut scan = tag_start + "<bookmark ".len();
+        let mut block_end = None;
+        while depth > 0 && scan < xml.len() {
+            let next_open = xml[scan..].find("<bookmark ");
+            let next_close = xml[scan..].find("</bookmark>");
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    depth += 1;
+                    scan += o + "<bookmark ".len();
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    scan += c + "</bookmark>".len();
+                    if depth == 0 {
+                        block_end = Some(scan);
+                    }
+                }
+                _ => break,
+            }
         }
 
-        let block = &xml[line_start..block_end];
+        let Some(mut end) = block_end else {
+            break;
+        };
+        if xml[end..].starts_with('\n') {
+            end += 1;
+        }
+
+        let block = &xml[line_start..end];
         let is_ours = block.contains(&id_marker)
             || href_marker
                 .as_deref()
@@ -120,9 +142,9 @@ fn remove_existing_bookmark(xml: &str, match_href: Option<&str>) -> String {
         if is_ours {
             out.push_str(&xml[pos..line_start]);
         } else {
-            out.push_str(&xml[pos..block_end]);
+            out.push_str(&xml[pos..end]);
         }
-        pos = block_end;
+        pos = end;
     }
 
     out.push_str(&xml[pos..]);

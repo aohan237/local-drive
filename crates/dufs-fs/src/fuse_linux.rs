@@ -1,21 +1,262 @@
 use crate::vfs::{DufsVfs, NodeMeta, ROOT_INO};
+use directories::BaseDirs;
 use dufs_core::DufsError;
 use fuser::{
     BackgroundSession, FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate,
     ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
     TimeOrNow,
 };
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tracing::{debug, error, info};
 
 const KERNEL_TTL: Duration = Duration::from_secs(1);
+const VIEW_INO_BASE: u64 = 1 << 58;
+const VIEW_FH_BASE: u64 = 1 << 58;
+
+/// Local overlay store for KDE Dolphin `.directory` view-properties files.
+/// - Inherits the user's Dolphin global view defaults (`~/.local/share/dolphin/view_properties/global/.directory`)
+///   so opening Local Drive immediately uses the user's preferred view mode (e.g. Details view, sort order).
+/// - Persists per-folder view changes locally under `~/.local/share/local-drive/dolphin-views/`
+///   and supports KDE's `QSaveFile` atomic write (`.directory.XXXXXX` -> `.directory`) without ever uploading
+///   `.directory` junk files to the remote server.
+struct DolphinViewStore {
+    base_dir: PathBuf,
+    global_default_path: Option<PathBuf>,
+    next_ino: u64,
+    next_fh: u64,
+    key_to_ino: HashMap<(String, String), u64>,
+    ino_to_key: HashMap<u64, (String, String)>,
+    temp_files: HashMap<(String, String), Vec<u8>>,
+    open_handles: HashMap<u64, (u64, Vec<u8>, bool)>,
+}
+
+impl DolphinViewStore {
+    fn new() -> Self {
+        let (base_dir, global_default_path) = if let Some(base) = BaseDirs::new() {
+            let local_data = base.data_local_dir();
+            (
+                local_data.join("local-drive").join("dolphin-views"),
+                Some(
+                    local_data
+                        .join("dolphin")
+                        .join("view_properties")
+                        .join("global")
+                        .join(".directory"),
+                ),
+            )
+        } else {
+            (std::env::temp_dir().join("local-drive-dolphin-views"), None)
+        };
+        let _ = fs::create_dir_all(&base_dir);
+        Self {
+            base_dir,
+            global_default_path,
+            next_ino: VIEW_INO_BASE,
+            next_fh: VIEW_FH_BASE,
+            key_to_ino: HashMap::new(),
+            ino_to_key: HashMap::new(),
+            temp_files: HashMap::new(),
+            open_handles: HashMap::new(),
+        }
+    }
+
+    fn is_view_name(name: &str) -> bool {
+        name == ".directory" || name.starts_with(".directory.")
+    }
+
+    fn is_view_ino(ino: u64) -> bool {
+        ino >= VIEW_INO_BASE
+    }
+
+    fn is_view_fh(fh: u64) -> bool {
+        fh >= VIEW_FH_BASE
+    }
+
+    fn storage_path_for(&self, parent_path: &str) -> PathBuf {
+        // Stable, filesystem-safe filename derived from logical remote path
+        let clean = parent_path.trim_matches('/');
+        let encoded = if clean.is_empty() {
+            "root".to_string()
+        } else {
+            clean
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                        (b as char).to_string()
+                    } else {
+                        format!("_{:02x}", b)
+                    }
+                })
+                .collect::<String>()
+        };
+        self.base_dir.join(format!("{}.directory", encoded))
+    }
+
+    fn read_bytes(&self, parent_path: &str, name: &str) -> Option<Vec<u8>> {
+        if name != ".directory" {
+            return self
+                .temp_files
+                .get(&(parent_path.to_string(), name.to_string()))
+                .cloned();
+        }
+        let local_path = self.storage_path_for(parent_path);
+        if let Ok(bytes) = fs::read(&local_path) {
+            return Some(bytes);
+        }
+        if let Some(ref global) = self.global_default_path {
+            if let Ok(bytes) = fs::read(global) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    fn write_bytes(&mut self, parent_path: &str, name: &str, data: &[u8]) {
+        if name == ".directory" {
+            let local_path = self.storage_path_for(parent_path);
+            let _ = fs::create_dir_all(&self.base_dir);
+            let _ = fs::write(local_path, data);
+        } else {
+            self.temp_files
+                .insert((parent_path.to_string(), name.to_string()), data.to_vec());
+        }
+    }
+
+    fn get_or_alloc_ino(&mut self, parent_path: &str, name: &str) -> u64 {
+        let key = (parent_path.to_string(), name.to_string());
+        if let Some(&ino) = self.key_to_ino.get(&key) {
+            return ino;
+        }
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        self.key_to_ino.insert(key.clone(), ino);
+        self.ino_to_key.insert(ino, key);
+        ino
+    }
+
+    fn lookup(&mut self, parent_path: &str, name: &str) -> Option<(u64, u64)> {
+        let bytes = self.read_bytes(parent_path, name)?;
+        let ino = self.get_or_alloc_ino(parent_path, name);
+        Some((ino, bytes.len() as u64))
+    }
+
+    fn getattr_size(&self, ino: u64) -> Option<u64> {
+        // Check open writable handles first for up-to-date size
+        for &(h_ino, ref buf, _) in self.open_handles.values() {
+            if h_ino == ino {
+                return Some(buf.len() as u64);
+            }
+        }
+        let (parent, name) = self.ino_to_key.get(&ino)?;
+        self.read_bytes(parent, name).map(|b| b.len() as u64)
+    }
+
+    fn create(&mut self, parent_path: &str, name: &str) -> (u64, u64) {
+        let ino = self.get_or_alloc_ino(parent_path, name);
+        self.write_bytes(parent_path, name, &[]);
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.open_handles.insert(fh, (ino, Vec::new(), true));
+        (ino, fh)
+    }
+
+    fn open(&mut self, ino: u64, truncate: bool) -> Option<u64> {
+        let (parent, name) = self.ino_to_key.get(&ino)?.clone();
+        let data = if truncate {
+            Vec::new()
+        } else {
+            self.read_bytes(&parent, &name).unwrap_or_default()
+        };
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.open_handles.insert(fh, (ino, data, truncate));
+        Some(fh)
+    }
+
+    fn read(&self, ino: u64, fh: u64, offset: u64, size: u32) -> Option<Vec<u8>> {
+        if let Some(&(_, ref buf, _)) = self.open_handles.get(&fh) {
+            let start = (offset as usize).min(buf.len());
+            let end = (start + size as usize).min(buf.len());
+            return Some(buf[start..end].to_vec());
+        }
+        let (parent, name) = self.ino_to_key.get(&ino)?;
+        let buf = self.read_bytes(parent, name)?;
+        let start = (offset as usize).min(buf.len());
+        let end = (start + size as usize).min(buf.len());
+        Some(buf[start..end].to_vec())
+    }
+
+    fn write(&mut self, fh: u64, offset: u64, data: &[u8]) -> Option<u32> {
+        let (_, buf, dirty) = self.open_handles.get_mut(&fh)?;
+        let end = offset as usize + data.len();
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        buf[offset as usize..end].copy_from_slice(data);
+        *dirty = true;
+        Some(data.len() as u32)
+    }
+
+    fn truncate(&mut self, ino: u64, new_size: u64) -> Option<u64> {
+        for &mut (h_ino, ref mut buf, ref mut dirty) in self.open_handles.values_mut() {
+            if h_ino == ino {
+                buf.resize(new_size as usize, 0);
+                *dirty = true;
+            }
+        }
+        let (parent, name) = self.ino_to_key.get(&ino)?.clone();
+        let mut data = self.read_bytes(&parent, &name).unwrap_or_default();
+        data.resize(new_size as usize, 0);
+        self.write_bytes(&parent, &name, &data);
+        Some(new_size)
+    }
+
+    fn flush(&mut self, fh: u64) {
+        let commit = self.open_handles.get_mut(&fh).and_then(|(ino, buf, dirty)| {
+            if *dirty {
+                *dirty = false;
+                Some((*ino, buf.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((ino, data)) = commit {
+            if let Some((parent, name)) = self.ino_to_key.get(&ino).cloned() {
+                self.write_bytes(&parent, &name, &data);
+            }
+        }
+    }
+
+    fn release(&mut self, fh: u64) {
+        self.flush(fh);
+        self.open_handles.remove(&fh);
+    }
+
+    fn unlink(&mut self, parent_path: &str, name: &str) {
+        if name == ".directory" {
+            let _ = fs::remove_file(self.storage_path_for(parent_path));
+        } else {
+            self.temp_files
+                .remove(&(parent_path.to_string(), name.to_string()));
+        }
+    }
+
+    fn rename(&mut self, old_parent: &str, old_name: &str, new_parent: &str, new_name: &str) {
+        if let Some(data) = self.read_bytes(old_parent, old_name) {
+            self.write_bytes(new_parent, new_name, &data);
+        }
+        self.unlink(old_parent, old_name);
+    }
+}
 
 pub struct DufsFuseFs {
     vfs: Arc<DufsVfs>,
+    views: DolphinViewStore,
     uid: u32,
     gid: u32,
 }
@@ -24,7 +265,12 @@ impl DufsFuseFs {
     pub fn new(vfs: Arc<DufsVfs>) -> Self {
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
-        Self { vfs, uid, gid }
+        Self {
+            vfs,
+            views: DolphinViewStore::new(),
+            uid,
+            gid,
+        }
     }
 
     fn to_attr(&self, meta: &NodeMeta) -> FileAttr {
@@ -56,6 +302,27 @@ impl DufsFuseFs {
         }
     }
 
+    fn view_file_attr(&self, ino: u64, size: u64) -> FileAttr {
+        let now = SystemTime::now();
+        FileAttr {
+            ino,
+            size,
+            blocks: (size + 511) / 512,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            crtime: now,
+            kind: FileType::RegularFile,
+            perm: 0o644,
+            nlink: 1,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+
     fn err_to_errno(err: &DufsError) -> libc::c_int {
         match err {
             DufsError::NotFound(_) => libc::ENOENT,
@@ -76,6 +343,18 @@ impl Filesystem for DufsFuseFs {
             reply.error(libc::EINVAL);
             return;
         };
+
+        if DolphinViewStore::is_view_name(name_str) {
+            if let Ok(parent_meta) = self.vfs.getattr(parent) {
+                if let Some((ino, size)) = self.views.lookup(&parent_meta.path, name_str) {
+                    reply.entry(&KERNEL_TTL, &self.view_file_attr(ino, size), 0);
+                    return;
+                }
+            }
+            reply.error(libc::ENOENT);
+            return;
+        }
+
         match self.vfs.lookup(parent, name_str) {
             Ok(meta) => reply.entry(&KERNEL_TTL, &self.to_attr(&meta), 0),
             Err(e) => {
@@ -86,6 +365,13 @@ impl Filesystem for DufsFuseFs {
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        if DolphinViewStore::is_view_ino(ino) {
+            match self.views.getattr_size(ino) {
+                Some(size) => reply.attr(&KERNEL_TTL, &self.view_file_attr(ino, size)),
+                None => reply.error(libc::ENOENT),
+            }
+            return;
+        }
         match self.vfs.getattr(ino) {
             Ok(meta) => reply.attr(&KERNEL_TTL, &self.to_attr(&meta)),
             Err(e) => reply.error(Self::err_to_errno(&e)),
@@ -110,6 +396,19 @@ impl Filesystem for DufsFuseFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        if DolphinViewStore::is_view_ino(ino) {
+            let final_size = if let Some(new_size) = size {
+                self.views.truncate(ino, new_size)
+            } else {
+                self.views.getattr_size(ino)
+            };
+            match final_size {
+                Some(s) => reply.attr(&KERNEL_TTL, &self.view_file_attr(ino, s)),
+                None => reply.error(libc::ENOENT),
+            }
+            return;
+        }
+
         if let Some(new_size) = size {
             match self.vfs.truncate(ino, new_size) {
                 Ok(meta) => reply.attr(&KERNEL_TTL, &self.to_attr(&meta)),
@@ -167,9 +466,17 @@ impl Filesystem for DufsFuseFs {
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        let truncate = (flags & libc::O_TRUNC) != 0;
+        if DolphinViewStore::is_view_ino(ino) {
+            match self.views.open(ino, truncate) {
+                Some(fh) => reply.opened(fh, 0),
+                None => reply.error(libc::ENOENT),
+            }
+            return;
+        }
+
         let acc_mode = flags & libc::O_ACCMODE;
         let write_mode = acc_mode == libc::O_WRONLY || acc_mode == libc::O_RDWR;
-        let truncate = (flags & libc::O_TRUNC) != 0;
 
         match self.vfs.open(ino, write_mode, truncate) {
             Ok(fh) => reply.opened(fh, 0),
@@ -195,6 +502,16 @@ impl Filesystem for DufsFuseFs {
             return;
         };
 
+        if DolphinViewStore::is_view_name(name_str) {
+            if let Ok(parent_meta) = self.vfs.getattr(parent) {
+                let (ino, fh) = self.views.create(&parent_meta.path, name_str);
+                reply.created(&KERNEL_TTL, &self.view_file_attr(ino, 0), 0, fh, 0);
+                return;
+            }
+            reply.error(libc::ENOENT);
+            return;
+        }
+
         match self.vfs.create(parent, name_str) {
             Ok((meta, fh)) => reply.created(&KERNEL_TTL, &self.to_attr(&meta), 0, fh, 0),
             Err(e) => {
@@ -217,6 +534,13 @@ impl Filesystem for DufsFuseFs {
     ) {
         if offset < 0 {
             reply.error(libc::EINVAL);
+            return;
+        }
+        if DolphinViewStore::is_view_ino(ino) || DolphinViewStore::is_view_fh(fh) {
+            match self.views.read(ino, fh, offset as u64, size) {
+                Some(data) => reply.data(&data),
+                None => reply.error(libc::ENOENT),
+            }
             return;
         }
         match self.vfs.read(ino, fh, offset as u64, size) {
@@ -244,6 +568,13 @@ impl Filesystem for DufsFuseFs {
             reply.error(libc::EINVAL);
             return;
         }
+        if DolphinViewStore::is_view_ino(ino) || DolphinViewStore::is_view_fh(fh) {
+            match self.views.write(fh, offset as u64, data) {
+                Some(written) => reply.written(written),
+                None => reply.error(libc::EBADF),
+            }
+            return;
+        }
         match self.vfs.write(ino, fh, offset as u64, data) {
             Ok(written) => reply.written(written),
             Err(e) => {
@@ -261,6 +592,11 @@ impl Filesystem for DufsFuseFs {
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
+        if DolphinViewStore::is_view_ino(ino) || DolphinViewStore::is_view_fh(fh) {
+            self.views.flush(fh);
+            reply.ok();
+            return;
+        }
         match self.vfs.flush(ino, fh) {
             Ok(()) => reply.ok(),
             Err(e) => {
@@ -280,6 +616,11 @@ impl Filesystem for DufsFuseFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        if DolphinViewStore::is_view_ino(ino) || DolphinViewStore::is_view_fh(fh) {
+            self.views.release(fh);
+            reply.ok();
+            return;
+        }
         match self.vfs.release(ino, fh) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(Self::err_to_errno(&e)),
@@ -313,6 +654,13 @@ impl Filesystem for DufsFuseFs {
             reply.error(libc::EINVAL);
             return;
         };
+        if DolphinViewStore::is_view_name(name_str) {
+            if let Ok(parent_meta) = self.vfs.getattr(parent) {
+                self.views.unlink(&parent_meta.path, name_str);
+            }
+            reply.ok();
+            return;
+        }
         match self.vfs.unlink(parent, name_str) {
             Ok(()) => reply.ok(),
             Err(e) => {
@@ -350,13 +698,17 @@ impl Filesystem for DufsFuseFs {
             reply.error(libc::EINVAL);
             return;
         };
+        if DolphinViewStore::is_view_name(old_str) || DolphinViewStore::is_view_name(new_str) {
+            if let (Ok(old_p), Ok(new_p)) = (self.vfs.getattr(parent), self.vfs.getattr(newparent)) {
+                self.views.rename(&old_p.path, old_str, &new_p.path, new_str);
+            }
+            reply.ok();
+            return;
+        }
         match self.vfs.rename(parent, old_str, newparent, new_str) {
             Ok(()) => reply.ok(),
             Err(e) => {
-                error!(
-                    "rename({} -> {}) 失败: {}",
-                    old_str, new_str, e
-                );
+                error!("rename({} -> {}) 失败: {}", old_str, new_str, e);
                 reply.error(Self::err_to_errno(&e));
             }
         }
@@ -368,12 +720,6 @@ impl Filesystem for DufsFuseFs {
         let total_blocks: u64 = (100 * 1024 * 1024 * 1024) / bsize as u64;
         reply.statfs(total_blocks, total_blocks, total_blocks, 1_000_000, 1_000_000, bsize, 255, bsize);
     }
-}
-
-pub struct MountHandle {
-    session: Option<BackgroundSession>,
-    vfs: Arc<DufsVfs>,
-    mount_point: std::path::PathBuf,
 }
 
 /// If a previous crash left a stale FUSE mountpoint (ENOTCONN), lazy-unmount it cleanly.
@@ -400,6 +746,12 @@ fn lazy_unmount(mount_point: &Path) {
             .arg(mount_point)
             .status();
     }
+}
+
+pub struct MountHandle {
+    session: Option<BackgroundSession>,
+    vfs: Arc<DufsVfs>,
+    mount_point: std::path::PathBuf,
 }
 
 impl MountHandle {
@@ -434,11 +786,18 @@ impl MountHandle {
     pub fn set_label(&self, _label: &str) {}
 
     pub fn unmount(mut self) {
-        if let Some(session) = self.session.take() {
-            info!("正在安全卸载 {:?}", self.mount_point);
-            lazy_unmount(&self.mount_point);
-            drop(session);
+        if self.mounted() {
+            if let Some(session) = self.session.take() {
+                info!("正在安全卸载 {:?}", self.mount_point);
+                lazy_unmount(&self.mount_point);
+                drop(session);
+                let _ = fs::remove_dir(&self.mount_point);
+            }
         }
+    }
+
+    fn mounted(&self) -> bool {
+        self.session.is_some()
     }
 }
 
@@ -448,6 +807,7 @@ impl Drop for MountHandle {
             info!("自动卸载 {:?}", self.mount_point);
             lazy_unmount(&self.mount_point);
             drop(session);
+            let _ = fs::remove_dir(&self.mount_point);
         }
     }
 }

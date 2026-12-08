@@ -115,6 +115,7 @@ impl DufsDesktopApp {
         };
 
         let (tx, rx) = mpsc::channel::<AppAction>();
+        service::upgrade_installed_service_if_needed();
         let using_background_service = service::is_service_active();
 
         // Only bind IPC listener if background mount service is not already owning the socket
@@ -360,15 +361,19 @@ impl DufsDesktopApp {
         let display_name = profile.display_name().to_string();
         self.ensure_file_manager_integrated(&drive_label);
 
-        // If managed by background service, notify it via IPC to hot-switch!
+        // If managed by background service, verify it is genuinely alive before delegating via IPC
         if self.using_background_service {
-            if send_command(&IpcCommand::SwitchAccount(profile.id.clone())).is_ok() {
+            if service::is_service_active()
+                && send_command(&IpcCommand::SwitchAccount(profile.id.clone())).is_ok()
+            {
                 self.set_status(
                     format!("已自动切换至「{}」，网盘已同步刷新", display_name),
                     false,
                 );
                 return;
             }
+            // Background service stopped or unreachable — fall back cleanly to direct mount
+            self.using_background_service = false;
         }
 
         let client = match self.store.build_client(&profile) {
@@ -767,6 +772,10 @@ impl eframe::App for DufsDesktopApp {
                             }
                             if self.store.list_accounts().is_empty() {
                                 self.unmount();
+                                if self.using_background_service {
+                                    let _ = service::stop_user_service();
+                                    self.using_background_service = false;
+                                }
                                 let _ = platform::uninstall_file_manager_integration();
                             }
                             self.set_status(format!("已删除账号「{}」", removed.display_name()), false);
@@ -1074,8 +1083,13 @@ impl eframe::App for DufsDesktopApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.using_background_service {
-            info!("应用退出，正在安全卸载 FUSE 挂载点");
+            info!("应用退出，正在安全卸载挂载点");
             self.unmount();
+            // If autostart background service is enabled and an account exists, hand off mount to it
+            if service::is_service_installed() && self.store.active_account().is_some() {
+                info!("已开启开机自动连接，交由后台服务接管挂载");
+                let _ = service::start_user_service();
+            }
         }
     }
 }
