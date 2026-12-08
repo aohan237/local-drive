@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8F6E6E91-9A2B-4F3A-9D5E-1234567890AB}
 AppName=Local Drive
-AppVersion=0.1.5
+AppVersion=0.1.6
 AppPublisher=local-drive
 DefaultDirName={localappdata}\Programs\local-drive
 DefaultGroupName=Local Drive

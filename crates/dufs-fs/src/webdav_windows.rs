@@ -1,7 +1,6 @@
 use crate::vfs::{is_trash_path, DufsVfs};
 use dufs_core::{DufsError, RemoteEntry};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
-use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -325,12 +324,16 @@ fn handle_webdav_request(mut req: Request, vfs: &DufsVfs) {
             }
         }
         "PUT" => {
-            let mut body = Vec::new();
-            if req.as_reader().read_to_end(&mut body).is_err() {
+            let Ok(mut temp) = tempfile::NamedTempFile::new() else {
+                let _ = req.respond(Response::empty(StatusCode(500)));
+                return;
+            };
+            if std::io::copy(req.as_reader(), temp.as_file_mut()).is_err() {
                 let _ = req.respond(Response::empty(StatusCode(500)));
                 return;
             }
-            match client.upload_bytes(&logical_path, body) {
+            let _ = std::io::Write::flush(temp.as_file_mut());
+            match client.upload_file(&logical_path, temp.path()) {
                 Ok(()) => {
                     vfs.invalidate_cache();
                     let _ = req.respond(Response::empty(StatusCode(201)));

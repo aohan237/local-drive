@@ -9,9 +9,9 @@
   <key>CFBundleIdentifier</key>
   <string>io.local-drive.app</string>
   <key>CFBundleVersion</key>
-  <string>0.1.5</string>
+  <string>0.1.6</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.5</string>
+  <string>0.1.6</string>
   <key>CFBundleExecutable</key>
   <string>local-drive</string>
   <key>CFBundleIconFile</key>

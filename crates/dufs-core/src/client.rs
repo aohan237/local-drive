@@ -13,7 +13,7 @@ use url::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 const CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(5);
 
 /// Characters to percent-encode in individual URL path segments.

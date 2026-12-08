@@ -20,13 +20,15 @@ use tracing::{debug, error, info};
 /// Synthetic inode base for macOS Finder ephemeral metadata files (`._*`, `.DS_Store`).
 /// They succeed in RAM so Finder never aborts drag-and-drop, while NEVER polluting remote `dufs`.
 const EPHEMERAL_INO_BASE: u64 = 1 << 60;
-const IDLE_FLUSH_DELAY: Duration = Duration::from_millis(600);
+const IDLE_FLUSH_DELAY: Duration = Duration::from_millis(1500);
 
 struct PendingWrite {
     remote_path: String,
     temp_file: NamedTempFile,
     size: u64,
     dirty: bool,
+    uploading: bool,
+    generation: u64,
     last_write: Instant,
 }
 
@@ -167,37 +169,60 @@ impl DufsNfsFs {
     }
 }
 
-/// Flush a single pending write buffer to remote `dufs` via streaming HTTP PUT.
+/// Atomically snapshot and upload a pending write buffer to remote `dufs` via streaming HTTP PUT.
+/// Prevents any race between concurrent NFS WRITE RPCs and in-flight HTTP uploads.
 fn flush_pending_id(
     vfs: &DufsVfs,
     pending: &Mutex<HashMap<fileid3, PendingWrite>>,
     id: fileid3,
 ) -> Result<(), DufsError> {
-    let upload_info = {
-        let mut map = pending.lock().unwrap();
-        let Some(pw) = map.get_mut(&id) else {
-            return Ok(());
+    loop {
+        let snap_info = {
+            let mut map = pending.lock().unwrap();
+            let Some(pw) = map.get_mut(&id) else {
+                return Ok(());
+            };
+            if !pw.dirty || pw.uploading {
+                return Ok(());
+            }
+            pw.temp_file.as_file_mut().flush()?;
+            let snapshot = NamedTempFile::new()?;
+            fs::copy(pw.temp_file.path(), snapshot.path())?;
+            pw.uploading = true;
+            pw.dirty = false;
+            (pw.remote_path.clone(), snapshot, pw.generation)
         };
-        if !pw.dirty {
+
+        let (remote_path, snapshot, uploaded_gen) = snap_info;
+        let client = vfs.client();
+        let upload_res = client.upload_file(&remote_path, snapshot.path());
+
+        let need_retry = {
+            let mut map = pending.lock().unwrap();
+            if let Some(pw) = map.get_mut(&id) {
+                pw.uploading = false;
+                if upload_res.is_err() {
+                    pw.dirty = true;
+                    false
+                } else if pw.generation != uploaded_gen {
+                    // More WRITE chunks arrived while uploading; loop once more to upload final state
+                    pw.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        upload_res?;
+        vfs.invalidate_parent_dir(&remote_path);
+        debug!("macOS NFS 原子快照上传完成: {}", remote_path);
+        if !need_retry {
             return Ok(());
         }
-        pw.temp_file.as_file_mut().flush()?;
-        pw.dirty = false;
-        (pw.remote_path.clone(), pw.temp_file.path().to_path_buf())
-    };
-
-    let (remote_path, local_path) = upload_info;
-    let client = vfs.client();
-    if let Err(e) = client.upload_file(&remote_path, &local_path) {
-        // Mark dirty again on failure so next attempt can retry
-        if let Some(pw) = pending.lock().unwrap().get_mut(&id) {
-            pw.dirty = true;
-        }
-        return Err(e);
     }
-    vfs.invalidate_parent_dir(&remote_path);
-    debug!("macOS NFS 延迟上传完成: {}", remote_path);
-    Ok(())
 }
 
 #[async_trait]
@@ -267,6 +292,7 @@ impl NFSFileSystem for DufsNfsFs {
                         .map_err(|_| nfsstat3::NFS3ERR_IO)?;
                     pw.size = new_size;
                     pw.dirty = true;
+                    pw.generation = pw.generation.wrapping_add(1);
                     pw.last_write = Instant::now();
                     handled = true;
                 }
@@ -388,6 +414,8 @@ impl NFSFileSystem for DufsNfsFs {
                     temp_file: temp,
                     size: meta.size,
                     dirty: false,
+                    uploading: false,
+                    generation: 0,
                     last_write: Instant::now(),
                 });
                 Ok::<_, DufsError>(())
@@ -410,6 +438,7 @@ impl NFSFileSystem for DufsNfsFs {
                 pw.size = end;
             }
             pw.dirty = true;
+            pw.generation = pw.generation.wrapping_add(1);
             pw.last_write = Instant::now();
             pw.size
         };
@@ -452,6 +481,8 @@ impl NFSFileSystem for DufsNfsFs {
                     temp_file: temp,
                     size: 0,
                     dirty: true,
+                    uploading: false,
+                    generation: 1,
                     last_write: Instant::now(),
                 },
             );
@@ -649,9 +680,11 @@ impl MountHandle {
                             error!("macOS 后台延迟上传失败 (ino={}): {}", id, e);
                         }
                     }
-                    // Evict clean buffers idle for > 30s to keep disk/RAM lightweight
+                    // Evict clean, non-uploading buffers idle for > 30s to keep disk/RAM lightweight
                     let mut map = pending_flusher.lock().unwrap();
-                    map.retain(|_, pw| pw.dirty || pw.last_write.elapsed() < Duration::from_secs(30));
+                    map.retain(|_, pw| {
+                        pw.dirty || pw.uploading || pw.last_write.elapsed() < Duration::from_secs(30)
+                    });
                 }
             });
         }
