@@ -361,9 +361,11 @@ impl MountHandle {
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| anyhow::anyhow!("启动本地 NFSv3 服务超时"))??;
 
-        // `soft,timeo=20,retrans=2,noresvport` guarantees non-root mount and Finder never freezes
+        // `nobrowse` hides the ugly `127.0.0.1` network server entry from Finder's sidebar,
+        // while the mount folder itself (`~/<label>`) is directly accessible and opens cleanly in Finder.
+        // `soft,timeo=20,retrans=2,noresvport` guarantees non-root mount and Finder never freezes.
         let opts = format!(
-            "nolocks,vers=3,tcp,noresvport,rsize=131072,wsize=131072,soft,timeo=20,retrans=2,port={0},mountport={0}",
+            "nolocks,vers=3,tcp,noresvport,nobrowse,rsize=131072,wsize=131072,soft,timeo=20,retrans=2,port={0},mountport={0}",
             port
         );
         let output = Command::new("mount_nfs")
@@ -404,6 +406,7 @@ impl MountHandle {
         if self.mounted {
             self.mounted = false;
             force_unmount_macos(&self.mount_point);
+            let _ = fs::remove_dir(&self.mount_point);
             self.stop.store(true, Ordering::Relaxed);
         }
     }
@@ -414,6 +417,7 @@ impl Drop for MountHandle {
         if self.mounted {
             self.mounted = false;
             force_unmount_macos(&self.mount_point);
+            let _ = fs::remove_dir(&self.mount_point);
             self.stop.store(true, Ordering::Relaxed);
         }
     }

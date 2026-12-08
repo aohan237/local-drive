@@ -312,7 +312,8 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
     let (profile, client) = store.build_active_client()?;
     client.test_connection()?;
 
-    let mp = mountpoint.unwrap_or_else(|| store.config().mount_point.clone());
+    let raw_mp = mountpoint.unwrap_or_else(|| store.config().mount_point.clone());
+    let mp = platform::resolve_mount_point(&raw_mp, profile.drive_label());
     let vfs = Arc::new(DufsVfs::new(client));
     let handle = MountHandle::mount(vfs.clone(), &mp)?;
     handle.set_label(profile.drive_label());

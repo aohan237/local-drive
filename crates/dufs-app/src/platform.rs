@@ -1,8 +1,35 @@
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 use crate::dolphin;
+
+/// Resolve the effective mount path for the current platform and account drive label.
+/// On macOS, uses `~/<drive_label>` (e.g. `~/bigdata` or `~/Local Drive`) when the default
+/// mount point is configured, so Finder displays the user's custom label directly.
+pub fn resolve_mount_point(configured: &Path, drive_label: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let sanitized: String = drive_label
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '/' | ':' | '\0' => '_',
+                other => other,
+            })
+            .collect();
+        let folder_name = if sanitized.is_empty() {
+            "Local Drive".to_string()
+        } else {
+            sanitized
+        };
+        if let Some(parent) = configured.parent() {
+            return parent.join(folder_name);
+        }
+    }
+    let _ = drive_label;
+    configured.to_path_buf()
+}
 
 pub fn file_manager_name() -> &'static str {
     #[cfg(target_os = "linux")]

@@ -219,11 +219,20 @@ impl DufsDesktopApp {
         self.status_is_error = is_error;
     }
 
+    fn effective_mount_point(&self) -> PathBuf {
+        let label = self
+            .store
+            .active_account()
+            .map(|a| a.drive_label())
+            .unwrap_or("Local Drive");
+        platform::resolve_mount_point(&self.store.config().mount_point, label)
+    }
+
     /// Ensure OS file manager integration (e.g. Dolphin Places + right-click menu on Linux).
     fn ensure_file_manager_integrated(&self, label: &str) {
-        let mp = &self.store.config().mount_point;
+        let mp = platform::resolve_mount_point(&self.store.config().mount_point, label);
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("local-drive"));
-        let _ = platform::install_file_manager_integration(mp, &exe, label);
+        let _ = platform::install_file_manager_integration(&mp, &exe, label);
     }
 
     /// Validate credentials in a background thread; if OK, automatically save, mount/switch, and refresh Dolphin.
@@ -370,17 +379,22 @@ impl DufsDesktopApp {
             }
         };
 
+        let mount_point = platform::resolve_mount_point(&self.store.config().mount_point, &drive_label);
+
         if let Some(ref handle) = self.mount_handle {
-            handle.vfs().switch_client(client);
-            handle.set_label(&drive_label);
-            self.sync_tray();
-            self.spawn_background_refresh(display_name);
-            return;
+            // If mount path changed (e.g. macOS switched to an account with a different label), remount at new name
+            if handle.mount_point() == mount_point {
+                handle.vfs().switch_client(client);
+                handle.set_label(&drive_label);
+                self.sync_tray();
+                self.spawn_background_refresh(display_name);
+                return;
+            }
+            self.unmount();
         }
 
         // Run MountHandle::mount in a background thread so UI never freezes (especially Windows `net use`)
         let vfs = Arc::new(DufsVfs::new(client));
-        let mount_point = self.store.config().mount_point.clone();
         let account_name = display_name.clone();
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -583,7 +597,7 @@ impl DufsDesktopApp {
                     self.sync_tray();
                 }
                 AppAction::OpenDolphin => {
-                    let mp = self.store.config().mount_point.clone();
+                    let mp = self.effective_mount_point();
                     if let Err(e) = platform::open_in_file_manager(&mp) {
                         self.set_status(
                             format!("打开 {} 失败: {}", platform::file_manager_name(), e),
@@ -638,7 +652,7 @@ impl eframe::App for DufsDesktopApp {
                         .add_enabled(self.is_mounted(), egui::Button::new(open_label))
                         .clicked()
                     {
-                        let mp = self.store.config().mount_point.clone();
+                        let mp = self.effective_mount_point();
                         if let Err(e) = platform::open_in_file_manager(&mp) {
                             self.set_status(
                                 format!("打开 {} 失败: {}", platform::file_manager_name(), e),
@@ -751,7 +765,11 @@ impl eframe::App for DufsDesktopApp {
                             if self.form.editing_id.as_deref() == Some(&removed.id) {
                                 self.form = AccountForm::new_blank();
                             }
-                            self.set_status(format!("已删除账号「{}」", removed.name), false);
+                            if self.store.list_accounts().is_empty() {
+                                self.unmount();
+                                let _ = platform::uninstall_file_manager_integration();
+                            }
+                            self.set_status(format!("已删除账号「{}」", removed.display_name()), false);
                             self.sync_tray();
                         }
                         Err(e) => self.set_status(format!("删除失败: {}", e), true),

@@ -23,6 +23,5 @@ Terminal=false
 Categories=Network;FileTools;Utility;
 EOF
 
-"$BIN_DIR/local-drive" dolphin install || true
 echo "✅ 安装完成！可在应用菜单搜索「Local Drive」启动，或在终端运行 $BIN_DIR/local-drive"
-echo "如需卸载，请运行 ./uninstall.sh 或在应用「高级设置」中点击「彻底卸载本程序」。"
+echo "登录账号后将自动在 Dolphin 左侧栏创建网盘入口。如需卸载，请运行 ./uninstall.sh。"
