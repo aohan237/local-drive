@@ -141,11 +141,6 @@ fn main() -> Result<()> {
 
     match cli.command.unwrap_or(Commands::Gui) {
         Commands::Gui => {
-            let bg_active = service::is_service_active();
-            if !bg_active && send_command(&IpcCommand::ShowWindow).is_ok() {
-                info!("检测到已有 dufs-disk 窗口在运行，已唤起窗口");
-                return Ok(());
-            }
             gui::run_gui()?;
         }
         Commands::Mount { mountpoint, open } => {
@@ -160,29 +155,30 @@ fn main() -> Result<()> {
         }
         Commands::Service { action } => match action {
             ServiceCmd::Install => {
-                let p = service::install_user_service()?;
-                println!("已安装并启动后台静默服务: {:?}", p);
+                let p = service::enable_autostart()?;
+                let _ = service::spawn_mount_daemon();
+                println!("已开启开机自动启动: {:?}", p);
             }
             ServiceCmd::Start => {
-                service::start_user_service()?;
-                println!("后台服务已启动。");
+                service::spawn_mount_daemon()?;
+                println!("后台挂载服务已启动。");
             }
             ServiceCmd::Stop => {
-                service::stop_user_service()?;
-                println!("后台服务已停止并卸载网盘。");
+                service::stop_mount_daemon()?;
+                println!("后台挂载服务已停止并卸载网盘。");
             }
             ServiceCmd::Status => {
-                let installed = service::is_service_installed();
+                let autostart = service::is_autostart_enabled();
                 let active = service::is_service_active();
                 println!(
-                    "后台服务状态：已安装={}，运行中={}",
-                    if installed { "是" } else { "否" },
+                    "网盘服务状态：开机自启={}，运行中={}",
+                    if autostart { "已开启" } else { "未开启" },
                     if active { "是" } else { "否" }
                 );
             }
             ServiceCmd::Uninstall => {
-                service::uninstall_user_service()?;
-                println!("已停止并卸载后台静默服务。");
+                service::disable_autostart()?;
+                println!("已取消开机自动启动（当前已连接的网盘不受影响）。");
             }
         },
         Commands::Uninstall { purge } => {
@@ -308,6 +304,12 @@ fn handle_dolphin_cmd(action: DolphinCmd) -> Result<()> {
 }
 
 fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
+    // Single-instance guard: never spawn duplicate mount daemons
+    if ipc::is_daemon_running() {
+        info!("已有 local-drive 挂载进程在运行，跳过重复启动");
+        return Ok(());
+    }
+
     let store = AccountStore::load()?;
     let (profile, client) = store.build_active_client()?;
     client.test_connection()?;
@@ -321,10 +323,7 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
     if let Ok(exe) = std::env::current_exe() {
         let _ = platform::install_file_manager_integration(&mp, &exe, profile.drive_label());
     }
-    println!(
-        "已挂载 Local Drive：账号「{}」 -> {:?}（按 Ctrl+C 卸载退出）",
-        profile.name, mp
-    );
+    info!("已挂载 Local Drive：账号「{}」 -> {:?}", profile.display_name(), mp);
 
     // Background auto-refresh + verify + notify file manager without blocking startup
     {
@@ -345,13 +344,14 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
 
     let running = Arc::new(AtomicBool::new(true));
     let r_ctrlc = running.clone();
-    ctrlc::set_handler(move || {
+    let _ = ctrlc::set_handler(move || {
         r_ctrlc.store(false, Ordering::SeqCst);
-    })?;
+    });
 
     let vfs_ipc = vfs.clone();
     let r_ipc = running.clone();
-    let mp_ipc = mp.clone();
+    let current_mp = Arc::new(std::sync::Mutex::new(mp.clone()));
+    let current_mp_ipc = current_mp.clone();
     let handle = Arc::new(std::sync::Mutex::new(Some(handle)));
     let handle_ipc = handle.clone();
     spawn_ipc_listener(move |cmd| match cmd {
@@ -365,22 +365,47 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
                             } else {
                                 vfs_ipc.switch_client(new_client);
                                 let label = p.drive_label().to_string();
-                                if let Ok(guard) = handle_ipc.lock() {
-                                    if let Some(ref h) = *guard {
+                                let new_mp = platform::resolve_mount_point(
+                                    &s.config().mount_point,
+                                    &label,
+                                );
+
+                                // Check if mount path changed (e.g. different remark on Linux/macOS)
+                                let mut mp_guard = current_mp_ipc.lock().unwrap();
+                                if *mp_guard != new_mp {
+                                    let _ = platform::uninstall_file_manager_integration(Some(&*mp_guard));
+                                    if let Ok(mut h_guard) = handle_ipc.lock() {
+                                        if let Some(old_h) = h_guard.take() {
+                                            old_h.unmount();
+                                        }
+                                        match MountHandle::mount(vfs_ipc.clone(), &new_mp) {
+                                            Ok(new_h) => {
+                                                new_h.set_label(&label);
+                                                *h_guard = Some(new_h);
+                                                *mp_guard = new_mp.clone();
+                                            }
+                                            Err(e) => error!("切换挂载路径失败: {}", e),
+                                        }
+                                    }
+                                } else if let Ok(h_guard) = handle_ipc.lock() {
+                                    if let Some(ref h) = *h_guard {
                                         h.set_label(&label);
                                     }
                                 }
+
+                                let active_mp = mp_guard.clone();
+                                drop(mp_guard);
+
                                 if let Ok(exe) = std::env::current_exe() {
                                     let _ = platform::install_file_manager_integration(
-                                        &mp_ipc, &exe, &label,
+                                        &active_mp, &exe, &label,
                                     );
                                 }
                                 let vfs_bg = vfs_ipc.clone();
-                                let mp_bg = mp_ipc.clone();
                                 let pname = p.display_name().to_string();
                                 std::thread::spawn(move || match vfs_bg.refresh_and_verify() {
                                     Ok(n) => {
-                                        platform::notify_file_manager_refresh(&mp_bg);
+                                        platform::notify_file_manager_refresh(&active_mp);
                                         info!("热切换至「{}」并刷新完成，共 {} 项", pname, n);
                                     }
                                     Err(e) => error!("热切换后后台刷新失败: {}", e),
@@ -394,7 +419,7 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
         }
         IpcCommand::Refresh => {
             let vfs_bg = vfs_ipc.clone();
-            let mp_bg = mp_ipc.clone();
+            let mp_bg = current_mp_ipc.lock().unwrap().clone();
             std::thread::spawn(move || match vfs_bg.refresh_and_verify() {
                 Ok(n) => {
                     platform::notify_file_manager_refresh(&mp_bg);
@@ -404,7 +429,8 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
             });
         }
         IpcCommand::OpenDolphin => {
-            let _ = platform::open_in_file_manager(&mp_ipc);
+            let mp_now = current_mp_ipc.lock().unwrap().clone();
+            let _ = platform::open_in_file_manager(&mp_now);
         }
         IpcCommand::Quit => r_ipc.store(false, Ordering::SeqCst),
         IpcCommand::ShowWindow => {}
@@ -419,6 +445,7 @@ fn run_foreground_mount(mountpoint: Option<PathBuf>, open: bool) -> Result<()> {
             h.unmount();
         }
     }
-    println!("已安全卸载 {:?}", mp);
+    ipc::cleanup_ipc_endpoint();
+    info!("后台挂载进程已安全卸载退出");
     Ok(())
 }

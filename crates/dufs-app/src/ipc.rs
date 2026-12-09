@@ -38,15 +38,33 @@ fn port_file_path() -> PathBuf {
     }
 }
 
-#[cfg(windows)]
-pub fn is_ipc_reachable() -> bool {
-    let Ok(port_str) = std::fs::read_to_string(port_file_path()) else {
-        return false;
-    };
-    let Ok(port) = port_str.trim().parse::<u16>() else {
-        return false;
-    };
-    TcpStream::connect(("127.0.0.1", port)).is_ok()
+/// Check whether a detached `local-drive mount` daemon is currently alive and listening.
+pub fn is_daemon_running() -> bool {
+    #[cfg(unix)]
+    {
+        UnixStream::connect(socket_path()).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let Ok(port_str) = std::fs::read_to_string(port_file_path()) else {
+            return false;
+        };
+        let Ok(port) = port_str.trim().parse::<u16>() else {
+            return false;
+        };
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    }
+}
+
+pub fn cleanup_ipc_endpoint() {
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(socket_path());
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(port_file_path());
+    }
 }
 
 #[cfg(unix)]

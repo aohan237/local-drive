@@ -1,10 +1,9 @@
-use crate::ipc::{send_command, spawn_ipc_listener, IpcCommand};
+use crate::ipc::{self, send_command, IpcCommand};
 use crate::platform;
 use crate::service;
 #[cfg(target_os = "linux")]
 use crate::tray_linux::{start_tray, DufsTray, TraySnapshot};
 use dufs_core::{AccountProfile, AccountStore, DufsClient, DEFAULT_SERVER_URL};
-use dufs_fs::{DufsVfs, MountHandle};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -26,14 +25,13 @@ pub enum AppAction {
         password: Option<String>,
         result: Result<(), String>,
     },
-    MountDone {
+    DaemonConnectDone {
         op_id: u64,
         account_name: String,
-        result: Result<MountHandle, String>,
+        result: Result<(), String>,
     },
-    RefreshDone {
-        account_name: String,
-        result: Result<usize, String>,
+    DaemonStopDone {
+        result: Result<(), String>,
     },
     OpenDolphin,
     ToggleMount,
@@ -84,11 +82,10 @@ pub struct DufsDesktopApp {
     busy: bool,
     busy_since: Option<Instant>,
     active_op_id: u64,
-    using_background_service: bool,
+    connected: bool,
     confirm_uninstall: bool,
     show_log_preview: bool,
     log_preview_text: String,
-    mount_handle: Option<MountHandle>,
     #[cfg(target_os = "linux")]
     tray_handle: Option<ksni::Handle<DufsTray>>,
     rx: Receiver<AppAction>,
@@ -115,44 +112,32 @@ impl DufsDesktopApp {
         };
 
         let (tx, rx) = mpsc::channel::<AppAction>();
-        service::upgrade_installed_service_if_needed();
-        let using_background_service = service::is_service_active();
+        let connected = ipc::is_daemon_running();
 
-        // Only bind IPC listener if background mount service is not already owning the socket
-        if !using_background_service {
-            let ipc_tx = tx.clone();
-            let ctx_clone = cc.egui_ctx.clone();
-            spawn_ipc_listener(move |cmd| {
-                let action = match cmd {
-                    IpcCommand::SwitchAccount(name) => AppAction::SwitchAccount(name),
-                    IpcCommand::Refresh => AppAction::Refresh,
-                    IpcCommand::ShowWindow => AppAction::ShowWindow,
-                    IpcCommand::OpenDolphin => AppAction::OpenDolphin,
-                    IpcCommand::Quit => AppAction::Quit,
-                };
-                let _ = ipc_tx.send(action);
-                ctx_clone.request_repaint();
-            });
-        }
+        let status_message = if connected {
+            format!(
+                "网盘已在后台运行，关闭本窗口不会断开；可直接在 {} 中使用。",
+                platform::file_manager_name()
+            )
+        } else if store.active_account().is_some() {
+            "正在连接已保存的账号...".to_string()
+        } else {
+            "输入用户名和密码，点击「连接并使用」即可。".to_string()
+        };
 
         let mut app = Self {
             store,
             form,
             mount_point_input,
-            status_message: if using_background_service {
-                "后台网盘服务运行中，可直接切换账号或打开网盘。".to_string()
-            } else {
-                "输入用户名和密码，点击「连接并使用」即可。".to_string()
-            },
+            status_message,
             status_is_error: false,
             busy: false,
             busy_since: None,
             active_op_id: 0,
-            using_background_service,
+            connected,
             confirm_uninstall: false,
             show_log_preview: false,
             log_preview_text: String::new(),
-            mount_handle: None,
             #[cfg(target_os = "linux")]
             tray_handle: None,
             rx,
@@ -160,18 +145,15 @@ impl DufsDesktopApp {
             egui_ctx: cc.egui_ctx.clone(),
         };
 
-        // Auto-mount if not already served by background systemd service
-        if !app.using_background_service
-            && app.store.config().auto_mount
-            && app.store.active_account().is_some()
-        {
+        // If daemon is not yet running but an active account exists, auto-connect in background
+        if !app.connected && app.store.config().auto_mount {
             if let Some(active) = app.store.active_account().cloned() {
                 app.verify_and_activate_profile(active);
             }
         }
 
         #[cfg(target_os = "linux")]
-        if !app.using_background_service {
+        {
             let snap = app.tray_snapshot();
             app.tray_handle = Some(start_tray(snap, app.tx.clone()));
         }
@@ -180,12 +162,12 @@ impl DufsDesktopApp {
     }
 
     fn is_mounted(&self) -> bool {
-        self.using_background_service || self.mount_handle.is_some()
+        self.connected
     }
 
     fn status_line(&self) -> String {
         if let Some(acc) = self.store.active_account() {
-            if self.is_mounted() {
+            if self.connected {
                 format!("已连接：{}", acc.display_name())
             } else {
                 format!("未连接：{}", acc.display_name())
@@ -198,7 +180,7 @@ impl DufsDesktopApp {
     #[cfg(target_os = "linux")]
     fn tray_snapshot(&self) -> TraySnapshot {
         TraySnapshot {
-            mounted: self.is_mounted(),
+            mounted: self.connected,
             active_account_id: self.store.config().active_account_id.clone(),
             status_line: self.status_line(),
             accounts: self.store.list_accounts().to_vec(),
@@ -229,32 +211,6 @@ impl DufsDesktopApp {
         platform::resolve_mount_point(&self.store.config().mount_point, label)
     }
 
-    /// Ensure OS file manager sidebar integration in a background thread so UI never blocks.
-    fn ensure_file_manager_integrated(&self, label: &str) {
-        let mp = platform::resolve_mount_point(&self.store.config().mount_point, label);
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("local-drive"));
-        let label_owned = label.to_string();
-        std::thread::spawn(move || {
-            let _ = platform::install_file_manager_integration(&mp, &exe, &label_owned);
-        });
-    }
-
-    /// Validate credentials in a background thread; if OK, automatically save, mount/switch, and refresh Dolphin.
-    fn verify_and_activate_profile(&mut self, profile: AccountProfile) {
-        let password = if profile.anonymous {
-            None
-        } else {
-            self.store.get_password(&profile.id).ok().flatten()
-        };
-        self.spawn_verify_and_activate(
-            profile.id,
-            profile.name,
-            profile.server_url,
-            profile.username,
-            password,
-        );
-    }
-
     fn begin_busy(&mut self, msg: String) -> u64 {
         self.active_op_id = self.active_op_id.wrapping_add(1);
         self.busy = true;
@@ -268,6 +224,22 @@ impl DufsDesktopApp {
         self.busy = false;
         self.busy_since = None;
         self.set_status(msg, is_error);
+    }
+
+    /// Validate credentials in a background thread; if OK, save account and connect/switch detached daemon.
+    fn verify_and_activate_profile(&mut self, profile: AccountProfile) {
+        let password = if profile.anonymous {
+            None
+        } else {
+            self.store.get_password(&profile.id).ok().flatten()
+        };
+        self.spawn_verify_and_activate(
+            profile.id,
+            profile.name,
+            profile.server_url,
+            profile.username,
+            password,
+        );
     }
 
     fn spawn_verify_and_activate(
@@ -328,7 +300,6 @@ impl DufsDesktopApp {
         username: String,
         password: Option<String>,
     ) {
-        // Persist / switch active account
         let saved = if !profile_id.is_empty()
             && self.store.find_by_name_or_id(&profile_id).is_some()
         {
@@ -359,110 +330,45 @@ impl DufsDesktopApp {
             }
         };
 
-        self.form = AccountForm::from_profile(&profile, password.clone());
-        let drive_label = profile.drive_label().to_string();
+        self.form = AccountForm::from_profile(&profile, password);
         let display_name = profile.display_name().to_string();
-        self.ensure_file_manager_integrated(&drive_label);
+        let active_id = profile.id.clone();
 
-        // If managed by background service, verify it is genuinely alive before delegating via IPC
-        if self.using_background_service {
-            if service::is_service_active()
-                && send_command(&IpcCommand::SwitchAccount(profile.id.clone())).is_ok()
-            {
-                self.set_status(
-                    format!("已自动切换至「{}」，网盘已同步刷新", display_name),
-                    false,
-                );
-                return;
-            }
-            // Background service stopped or unreachable — fall back cleanly to direct mount
-            self.using_background_service = false;
-        }
-
-        let client = match self.store.build_client(&profile) {
-            Ok(c) => c,
-            Err(e) => {
-                self.set_status(format!("初始化客户端失败: {}", e), true);
-                return;
-            }
-        };
-
-        let mount_point = platform::resolve_mount_point(&self.store.config().mount_point, &drive_label);
-
-        if let Some(ref handle) = self.mount_handle {
-            // If mount path changed (e.g. macOS switched to an account with a different label), remount at new name
-            if handle.mount_point() == mount_point {
-                handle.vfs().switch_client(client);
-                handle.set_label(&drive_label);
-                self.sync_tray();
-                self.spawn_background_refresh(display_name);
-                return;
-            }
-            self.unmount();
-        }
-
-        // Run MountHandle::mount in a background thread so UI never freezes (especially Windows `net use`)
-        let vfs = Arc::new(DufsVfs::new(client));
-        let account_name = display_name.clone();
+        // Connect or hot-switch the detached background daemon in a worker thread (UI never freezes)
+        let op_id = self.begin_busy(format!("正在挂载并连接「{}」...", display_name));
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
-        let op_id = self.begin_busy(format!("正在后台挂载「{}」...", account_name));
+        let account_for_msg = display_name.clone();
 
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                MountHandle::mount(vfs, &mount_point)
-                    .map(|h| {
-                        h.set_label(&drive_label);
-                        h
-                    })
-                    .map_err(|e| e.to_string())
+                if ipc::is_daemon_running() {
+                    send_command(&IpcCommand::SwitchAccount(active_id))
+                        .map_err(|e| format!("通知后台切换失败: {}", e))
+                } else {
+                    service::spawn_mount_daemon().map_err(|e| e.to_string())
+                }
             }))
-            .unwrap_or_else(|_| Err("挂载线程发生内部异常".to_string()));
-            let _ = tx.send(AppAction::MountDone {
+            .unwrap_or_else(|_| Err("启动后台挂载线程异常".to_string()));
+
+            let _ = tx.send(AppAction::DaemonConnectDone {
                 op_id,
-                account_name,
+                account_name: account_for_msg,
                 result,
             });
             ctx.request_repaint();
         });
     }
 
-    fn spawn_background_refresh(&mut self, account_name: String) {
-        if self.using_background_service {
-            let _ = send_command(&IpcCommand::Refresh);
-            self.set_status("已通知后台服务刷新目录", false);
-            return;
-        }
-
-        if let Some(ref handle) = self.mount_handle {
-            let vfs = handle.vfs().clone();
-            let mp = handle.mount_point().to_path_buf();
-            let tx = self.tx.clone();
-            let ctx = self.egui_ctx.clone();
-            self.set_status(format!("正在后台加载「{}」的目录...", account_name), false);
-
-            std::thread::spawn(move || {
-                let result = vfs.refresh_and_verify().map_err(|e| e.to_string());
-                if result.is_ok() {
-                    platform::notify_file_manager_refresh(&mp);
-                }
-                let _ = tx.send(AppAction::RefreshDone {
-                    account_name,
-                    result,
-                });
-                ctx.request_repaint();
-            });
-        } else {
-            self.set_status("当前未连接", true);
-        }
-    }
-
-    fn unmount(&mut self) {
-        if let Some(handle) = self.mount_handle.take() {
-            handle.unmount();
-            self.set_status("已断开连接", false);
-        }
-        self.sync_tray();
+    fn spawn_stop_daemon(&mut self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.set_status("正在停止网盘挂载...", false);
+        std::thread::spawn(move || {
+            let result = service::stop_mount_daemon().map_err(|e| e.to_string());
+            let _ = tx.send(AppAction::DaemonStopDone { result });
+            ctx.request_repaint();
+        });
     }
 
     fn switch_to_account(&mut self, key: &str) {
@@ -485,7 +391,6 @@ impl DufsDesktopApp {
             self.form.server_url.trim().to_string()
         };
         let username = self.form.username.trim().to_string();
-        // Keep remark empty if user didn't enter one so drive uses default "Local Drive"
         let name = self.form.name.trim().to_string();
         let profile_id = self.form.editing_id.clone().unwrap_or_default();
         let password = if username.is_empty() {
@@ -498,7 +403,6 @@ impl DufsDesktopApp {
     }
 
     fn process_actions(&mut self, ctx: &egui::Context) {
-        // Watchdog: never stay stuck in busy state for more than 15 seconds
         if self.busy {
             if let Some(since) = self.busy_since {
                 if since.elapsed() > BUSY_WATCHDOG_TIMEOUT {
@@ -515,12 +419,12 @@ impl DufsDesktopApp {
                     self.switch_to_account(&key);
                 }
                 AppAction::Refresh => {
-                    let name = self
-                        .store
-                        .active_account()
-                        .map(|a| a.display_name().to_string())
-                        .unwrap_or_else(|| "当前账号".to_string());
-                    self.spawn_background_refresh(name);
+                    if send_command(&IpcCommand::Refresh).is_ok() {
+                        self.set_status("已通知后台网盘刷新目录缓存", false);
+                    } else {
+                        self.connected = false;
+                        self.set_status("当前未连接", true);
+                    }
                 }
                 AppAction::VerifyAndActivateDone {
                     op_id,
@@ -556,58 +460,40 @@ impl DufsDesktopApp {
                         }
                     }
                 }
-                AppAction::MountDone {
+                AppAction::DaemonConnectDone {
                     op_id,
                     account_name,
                     result,
                 } => {
                     if op_id != self.active_op_id {
-                        // Cancelled while mounting — immediately unmount stale handle if it succeeded
-                        if let Ok(handle) = result {
-                            handle.unmount();
-                        }
                         continue;
                     }
                     self.busy = false;
                     self.busy_since = None;
                     match result {
-                        Ok(handle) => {
-                            let label = self
-                                .store
-                                .active_account()
-                                .map(|a| a.drive_label().to_string())
-                                .unwrap_or_else(|| "Local Drive".to_string());
-                            self.mount_handle = Some(handle);
-                            // Pin to Dolphin Places / macOS Finder Favorites / Windows Quick Access after mount exists
-                            self.ensure_file_manager_integrated(&label);
-                            self.sync_tray();
-                            self.spawn_background_refresh(account_name);
-                        }
-                        Err(e) => {
-                            self.set_status(format!("挂载失败: {}", e), true);
-                            self.sync_tray();
-                        }
-                    }
-                }
-                AppAction::RefreshDone {
-                    account_name,
-                    result,
-                } => {
-                    match result {
-                        Ok(count) => {
+                        Ok(()) => {
+                            self.connected = true;
                             self.set_status(
                                 format!(
-                                    "已连接「{}」，加载了 {} 个文件/目录，可直接在 {} 中使用",
+                                    "已连接「{}」，可直接在 {} 中使用（关闭本窗口不会断开）",
                                     account_name,
-                                    count,
                                     platform::file_manager_name()
                                 ),
                                 false,
                             );
                         }
                         Err(e) => {
-                            self.set_status(format!("目录加载失败：{}", e), true);
+                            self.connected = ipc::is_daemon_running();
+                            self.set_status(format!("挂载失败：{}", e), true);
                         }
+                    }
+                    self.sync_tray();
+                }
+                AppAction::DaemonStopDone { result } => {
+                    self.connected = ipc::is_daemon_running();
+                    match result {
+                        Ok(()) => self.set_status("已停止网盘挂载", false),
+                        Err(e) => self.set_status(format!("停止失败: {}", e), true),
                     }
                     self.sync_tray();
                 }
@@ -621,8 +507,8 @@ impl DufsDesktopApp {
                     }
                 }
                 AppAction::ToggleMount => {
-                    if self.is_mounted() {
-                        self.unmount();
+                    if self.connected {
+                        self.spawn_stop_daemon();
                     } else if let Some(active) = self.store.active_account().cloned() {
                         self.verify_and_activate_profile(active);
                     }
@@ -632,9 +518,6 @@ impl DufsDesktopApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 AppAction::Quit => {
-                    if !self.using_background_service {
-                        self.unmount();
-                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -646,7 +529,7 @@ impl eframe::App for DufsDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_actions(ctx);
 
-        // Clean minimal top bar
+        // Top bar
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -692,7 +575,7 @@ impl eframe::App for DufsDesktopApp {
             ui.add_space(5.0);
         });
 
-        // Left sidebar: click an account to switch directly!
+        // Left sidebar: accounts
         egui::SidePanel::left("accounts_panel")
             .resizable(true)
             .default_width(230.0)
@@ -730,7 +613,6 @@ impl eframe::App for DufsDesktopApp {
                                 } else {
                                     acc.display_name().to_string()
                                 };
-                                // Clicking account name switches directly if not already active
                                 if ui
                                     .add_enabled(
                                         !self.busy,
@@ -786,13 +668,12 @@ impl eframe::App for DufsDesktopApp {
                                     removed.drive_label(),
                                 );
                                 let _ = platform::uninstall_file_manager_integration(Some(&mp));
-                                self.unmount();
-                                if self.using_background_service {
-                                    let _ = service::stop_user_service();
-                                    self.using_background_service = false;
-                                }
+                                self.spawn_stop_daemon();
                             }
-                            self.set_status(format!("已删除账号「{}」", removed.display_name()), false);
+                            self.set_status(
+                                format!("已删除账号「{}」", removed.display_name()),
+                                false,
+                            );
                             self.sync_tray();
                         }
                         Err(e) => self.set_status(format!("删除失败: {}", e), true),
@@ -800,7 +681,7 @@ impl eframe::App for DufsDesktopApp {
                 }
             });
 
-        // Main panel: ultra-simple login/edit form + collapsed advanced settings
+        // Main panel
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(8.0);
             let title = if self.form.editing_id.is_some() {
@@ -890,39 +771,25 @@ impl eframe::App for DufsDesktopApp {
                 }
             });
 
+            // Independent boot autostart toggle — NEVER stops or unmounts the running drive!
+            ui.add_space(12.0);
+            let mut autostart = service::is_autostart_enabled();
+            if ui
+                .checkbox(&mut autostart, "开机自动启动（重启电脑后自动无感挂载）")
+                .changed()
             {
-                ui.add_space(12.0);
-                let mut autostart = service::is_service_installed();
-                if ui
-                    .checkbox(
-                        &mut autostart,
-                        "开机自动连接（关闭本窗口后网盘仍保持可用）",
-                    )
-                    .changed()
-                {
-                    if autostart {
-                        self.unmount();
-                        match service::install_user_service() {
-                            Ok(_) => {
-                                self.using_background_service = true;
-                                self.set_status(
-                                    format!(
-                                        "已开启开机自动连接！以后打开 {} 直接用，关掉此窗口也不会断开。",
-                                        platform::file_manager_name()
-                                    ),
-                                    false,
-                                );
-                            }
-                            Err(e) => self.set_status(format!("开启失败: {}", e), true),
-                        }
-                    } else {
-                        match service::uninstall_user_service() {
-                            Ok(()) => {
-                                self.using_background_service = false;
-                                self.set_status("已关闭开机自动连接", false);
-                            }
-                            Err(e) => self.set_status(format!("关闭失败: {}", e), true),
-                        }
+                if autostart {
+                    match service::enable_autostart() {
+                        Ok(_) => self.set_status("已开启开机自动启动", false),
+                        Err(e) => self.set_status(format!("开启开机自启失败: {}", e), true),
+                    }
+                } else {
+                    match service::disable_autostart() {
+                        Ok(()) => self.set_status(
+                            "已取消开机自动启动（当前已连接的网盘保持运行）",
+                            false,
+                        ),
+                        Err(e) => self.set_status(format!("取消开机自启失败: {}", e), true),
                     }
                 }
             }
@@ -944,19 +811,12 @@ impl eframe::App for DufsDesktopApp {
                             if let Err(e) = self.store.set_mount_point(new_path.clone()) {
                                 self.set_status(format!("修改失败: {}", e), true);
                             } else {
-                                let label = self
-                                    .store
-                                    .active_account()
-                                    .map(|a| a.drive_label().to_string())
-                                    .unwrap_or_else(|| "Local Drive".to_string());
-                                self.ensure_file_manager_integrated(&label);
-                                if !self.using_background_service && self.is_mounted() {
-                                    self.unmount();
+                                self.set_status(format!("挂载路径已更新为 {:?}", new_path), false);
+                                if self.connected {
                                     if let Some(active) = self.store.active_account().cloned() {
-                                        self.verify_and_activate_profile(active);
+                                        let _ = send_command(&IpcCommand::SwitchAccount(active.id));
                                     }
                                 }
-                                self.set_status(format!("挂载路径已更新为 {:?}", new_path), false);
                             }
                         }
                     });
@@ -964,35 +824,20 @@ impl eframe::App for DufsDesktopApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("手动刷新目录").clicked() {
-                            let name = self
-                                .store
-                                .active_account()
-                                .map(|a| a.name.clone())
-                                .unwrap_or_else(|| "当前账号".to_string());
-                            self.spawn_background_refresh(name);
+                            if send_command(&IpcCommand::Refresh).is_ok() {
+                                self.set_status("已通知后台网盘刷新目录缓存", false);
+                            } else {
+                                self.set_status("当前未连接", true);
+                            }
                         }
-                        if self.using_background_service {
-                            if ui.button("停止后台服务").clicked() {
-                                match service::stop_user_service() {
-                                    Ok(()) => {
-                                        self.using_background_service = false;
-                                        self.set_status("已停止后台服务并卸载网盘", false);
-                                    }
-                                    Err(e) => self.set_status(format!("停止服务失败: {}", e), true),
-                                }
-                            }
-                        } else if self.is_mounted() {
+                        if self.connected {
                             if ui.button("停止挂载").clicked() {
-                                self.unmount();
+                                self.spawn_stop_daemon();
                             }
-                        } else if service::is_service_installed() {
-                            if ui.button("启动后台服务").clicked() {
-                                match service::start_user_service() {
-                                    Ok(()) => {
-                                        self.using_background_service = true;
-                                        self.set_status("已重新启动后台服务", false);
-                                    }
-                                    Err(e) => self.set_status(format!("启动服务失败: {}", e), true),
+                        } else if self.store.active_account().is_some() {
+                            if ui.button("重新连接").clicked() {
+                                if let Some(active) = self.store.active_account().cloned() {
+                                    self.verify_and_activate_profile(active);
                                 }
                             }
                         }
@@ -1074,10 +919,9 @@ impl eframe::App for DufsDesktopApp {
                                 )
                                 .clicked()
                             {
-                                self.unmount();
                                 match service::uninstall_everything(true) {
                                     Ok(()) => {
-                                        self.using_background_service = false;
+                                        self.connected = false;
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
                                     Err(e) => {
@@ -1096,15 +940,8 @@ impl eframe::App for DufsDesktopApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if !self.using_background_service {
-            info!("应用退出，正在安全卸载挂载点");
-            self.unmount();
-            // If autostart background service is enabled and an account exists, hand off mount to it
-            if service::is_service_installed() && self.store.active_account().is_some() {
-                info!("已开启开机自动连接，交由后台服务接管挂载");
-                let _ = service::start_user_service();
-            }
-        }
+        // Closing the control window NEVER unmounts the detached background mount daemon!
+        info!("配置窗口已关闭，后台网盘挂载保持运行");
     }
 }
 
