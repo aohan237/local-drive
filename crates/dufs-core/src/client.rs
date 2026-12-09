@@ -385,20 +385,40 @@ impl DufsClient {
         Ok(n)
     }
 
-    /// Upload bytes to remote path via HTTP PUT.
+    /// Upload bytes to remote path via HTTP PUT (with automatic delete-then-retry on overwrite conflicts).
     pub fn upload_bytes(&self, remote_path: &str, data: Vec<u8>) -> Result<(), DufsError> {
         let resp =
             self.execute_with_auth(Method::PUT, remote_path, false, TRANSFER_TIMEOUT, |req| {
                 Ok(req.body(data.clone()))
             })?;
 
-        if !resp.status().is_success() {
-            return Err(Self::map_error_status(resp.status(), remote_path));
+        if resp.status().is_success() {
+            return Ok(());
         }
-        Ok(())
+
+        // Some dufs / WebDAV configs reject overwriting an existing file via PUT; delete and retry once.
+        if matches!(
+            resp.status(),
+            StatusCode::CONFLICT
+                | StatusCode::PRECONDITION_FAILED
+                | StatusCode::FORBIDDEN
+                | StatusCode::BAD_REQUEST
+        ) && self.delete(remote_path).is_ok()
+        {
+            let retry =
+                self.execute_with_auth(Method::PUT, remote_path, false, TRANSFER_TIMEOUT, |req| {
+                    Ok(req.body(data.clone()))
+                })?;
+            if retry.status().is_success() {
+                return Ok(());
+            }
+            return Err(Self::map_error_status(retry.status(), remote_path));
+        }
+
+        Err(Self::map_error_status(resp.status(), remote_path))
     }
 
-    /// Stream-upload a local file to remote path via HTTP PUT.
+    /// Stream-upload a local file to remote path via HTTP PUT (with automatic delete-then-retry on overwrite conflicts).
     pub fn upload_file(&self, remote_path: &str, local_path: &Path) -> Result<(), DufsError> {
         let resp =
             self.execute_with_auth(Method::PUT, remote_path, false, TRANSFER_TIMEOUT, |req| {
@@ -407,10 +427,31 @@ impl DufsClient {
                 Ok(req.header(CONTENT_LENGTH, len).body(Body::sized(file, len)))
             })?;
 
-        if !resp.status().is_success() {
-            return Err(Self::map_error_status(resp.status(), remote_path));
+        if resp.status().is_success() {
+            return Ok(());
         }
-        Ok(())
+
+        if matches!(
+            resp.status(),
+            StatusCode::CONFLICT
+                | StatusCode::PRECONDITION_FAILED
+                | StatusCode::FORBIDDEN
+                | StatusCode::BAD_REQUEST
+        ) && self.delete(remote_path).is_ok()
+        {
+            let retry =
+                self.execute_with_auth(Method::PUT, remote_path, false, TRANSFER_TIMEOUT, |req| {
+                    let file = File::open(local_path)?;
+                    let len = file.metadata()?.len();
+                    Ok(req.header(CONTENT_LENGTH, len).body(Body::sized(file, len)))
+                })?;
+            if retry.status().is_success() {
+                return Ok(());
+            }
+            return Err(Self::map_error_status(retry.status(), remote_path));
+        }
+
+        Err(Self::map_error_status(resp.status(), remote_path))
     }
 
     /// Create a remote directory via WebDAV MKCOL.
@@ -446,16 +487,40 @@ impl DufsClient {
         let method = Method::from_bytes(b"MOVE").unwrap();
         let overwrite_val = if overwrite { "T" } else { "F" };
 
-        let resp = self.execute_with_auth(method, from_path, false, METADATA_TIMEOUT, |req| {
+        let resp = self.execute_with_auth(method.clone(), from_path, false, METADATA_TIMEOUT, |req| {
             Ok(req
                 .header("Destination", &dest_url)
                 .header("Overwrite", overwrite_val))
         })?;
 
-        if !resp.status().is_success() {
-            return Err(Self::map_error_status(resp.status(), from_path));
+        if resp.status().is_success() {
+            return Ok(());
         }
-        Ok(())
+
+        // If destination already exists and server refused overwrite MOVE, delete destination first and retry
+        if overwrite
+            && matches!(
+                resp.status(),
+                StatusCode::CONFLICT
+                    | StatusCode::PRECONDITION_FAILED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::BAD_REQUEST
+            )
+            && self.delete(to_path).is_ok()
+        {
+            let retry =
+                self.execute_with_auth(method, from_path, false, METADATA_TIMEOUT, |req| {
+                    Ok(req
+                        .header("Destination", &dest_url)
+                        .header("Overwrite", overwrite_val))
+                })?;
+            if retry.status().is_success() {
+                return Ok(());
+            }
+            return Err(Self::map_error_status(retry.status(), from_path));
+        }
+
+        Err(Self::map_error_status(resp.status(), from_path))
     }
 
     fn parse_multistatus(&self, xml: &str) -> Result<Vec<RemoteEntry>, DufsError> {

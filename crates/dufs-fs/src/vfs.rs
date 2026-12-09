@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::NamedTempFile;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 pub const ROOT_INO: u64 = 1;
 const DIR_CACHE_TTL: Duration = Duration::from_secs(3);
@@ -665,7 +665,7 @@ impl DufsVfs {
         newparent_ino: u64,
         newname: &str,
     ) -> Result<(), DufsError> {
-        let (old_path, new_path) = {
+        let (old_path, new_path, old_ino) = {
             let state = self.state.lock().unwrap();
             let old_parent = state
                 .ino_to_node
@@ -677,24 +677,49 @@ impl DufsVfs {
                 .get(&newparent_ino)
                 .map(|n| n.path.clone())
                 .ok_or_else(|| DufsError::NotFound(format!("newparent ino={}", newparent_ino)))?;
-            (
-                join_remote_path(&old_parent, name),
-                join_remote_path(&new_parent, newname),
-            )
+            let old_p = join_remote_path(&old_parent, name);
+            let new_p = join_remote_path(&new_parent, newname);
+            let old_ino = state.path_to_ino.get(&old_p).copied();
+            (old_p, new_p, old_ino)
         };
 
         if is_trash_path(&new_path) {
             return Err(DufsError::Forbidden("远端网盘禁止移入回收站目录".to_string()));
         }
 
-        let client = self.client();
-        client.move_entry(&old_path, &new_path, true)?;
+        // If the source file (e.g. Dolphin's `foo.exe.part`) is still buffered in an open
+        // writable handle and has not yet been uploaded to the server, upload it directly
+        // to `new_path` so rename-before-close overwrites succeed cleanly in a single PUT!
+        let mut uploaded_from_open_handle = false;
+        if let Some(ino) = old_ino {
+            let mut handles = self.handles.lock().unwrap();
+            for handle in handles.values_mut() {
+                if handle.ino == ino {
+                    if let HandleKind::Writable { temp_file, dirty } = &mut handle.kind {
+                        if *dirty {
+                            temp_file.as_file_mut().flush()?;
+                            let local_path = temp_file.path().to_path_buf();
+                            let client = self.client();
+                            client.upload_file(&new_path, &local_path)?;
+                            *dirty = false;
+                            uploaded_from_open_handle = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !uploaded_from_open_handle {
+            let client = self.client();
+            client.move_entry(&old_path, &new_path, true)?;
+        }
 
         let mut state = self.state.lock().unwrap();
         state.rename_path(&old_path, &new_path);
         state.dir_cache.remove(&parent_ino);
         state.dir_cache.remove(&newparent_ino);
-        warn!("已重命名/移动: {} -> {}", old_path, new_path);
+        info!("已重命名/移动: {} -> {}", old_path, new_path);
         Ok(())
     }
 }
